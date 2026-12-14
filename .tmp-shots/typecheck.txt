@@ -1,0 +1,2 @@
+$ node scripts/link-dsh.mjs && tsc --noEmit
+[link-dsh] linked 0, already correct 15, unresolved 0

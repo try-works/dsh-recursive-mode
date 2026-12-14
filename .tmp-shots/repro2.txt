@@ -1,0 +1,64 @@
+npm warn Unknown env config "manage-package-manager-versions". This will stop working in the next major version of npm.
+
+ RUN  v2.1.9 D:/DEV/dsh-recursive-mode
+
+stdout | tests/zz-repro-nongit.spec.ts > REPRO: non-git workspace, otherwise-compliant phase 0 > records the order of emitted messages and the refusal text
+=== GUARD DECISION (the object index.ts logs) ===
+{"kind":"allow","rule":"transition","warn":"transition gate (report-only) failed: phase doc must re-read effective inputs (## Effective Inputs Re-read)","transition":{"passed":false,"failures":["phase doc must re-read effective inputs (## Effective Inputs Re-read)"]},"runId":"01-todo-cli"}
+=== EMITTED LINES, IN ORDER ===
+STDERR [recursive] tool guard (strict) allowed this call: transition gate (report-only) failed: phase doc must re-read effective inputs (## Effective Inputs Re-read)
+STDOUT Linting run: 01-todo-cli
+STDOUT Path: E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli
+STDOUT Workflow Profile: recursive-mode-audit-v2
+STDOUT 
+STDOUT [FAIL] E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli: Unable to verify git diff basis: Unable to resolve baseline reference '702f27d3d350236e26d723d77bf1b22144004e17': fatal: not a git repository (or any of the parent directories): .git
+STDOUT 
+STDOUT [FAIL] E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\00-worktree.md: Phase 0 diff basis is not executable: Unable to resolve baseline reference '702f27d3d350236e26d723d77bf1b22144004e17': fatal: not a git repository (or any of the parent directories): .git
+STDOUT 
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\01-as-is.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\01.5-root-cause.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\02-to-be-plan.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\03-implementation-summary.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\03.5-code-review.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\04-test-summary.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\05-manual-qa.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\06-decisions-update.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\07-state-update.md
+STDOUT [WARN] Missing artifact (ok if not reached yet): E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\08-memory-impact.md
+STDOUT [FAIL] E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli\00-worktree.md: Phase-sequence violation: '00-worktree.md' exists but prerequisite '00-requirements.md' is DRAFT (must be LOCKED first)
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\domains: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\patterns: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\incidents: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\episodes: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\archive: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\skills: Memory subdirectory is missing
+STDOUT 
+STDOUT [WARN] E:\tmp\rm-nongit2-0I2iGI\.recursive\memory\skills\SKILLS.md: Skill memory router file is missing
+STDOUT 
+STDOUT ----
+STDOUT 
+STDOUT Summary
+STDOUT - FAIL: 3
+STDOUT - WARN: 17
+STDOUT 
+STDOUT [FAIL] Lint failed
+=== REFUSAL THROWN (becomes the tool payload) ===
+Artifact 00-requirements.md does not meet the phase standard, so it was not locked: E:\tmp\rm-nongit2-0I2iGI\.recursive\run\01-todo-cli: Unable to verify git diff basis: Unable to resolve baseline reference '702f27d3d350236e26d723d77bf1b22144004e17': fatal: not a git repository (or any of the parent directories): .git
+=== guard-decisions.jsonl ===
+=== 00-requirements.md status line after the attempt ===
+Status: `DRAFT`
+
+ ✓ tests/zz-repro-nongit.spec.ts (1 test) 1989ms
+   ✓ REPRO: non-git workspace, otherwise-compliant phase 0 > records the order of emitted messages and the refusal text 1987ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  19:12:14
+   Duration  5.17s (transform 1.28s, setup 0ms, collect 1.74s, tests 1.99s, environment 0ms, prepare 403ms)
+

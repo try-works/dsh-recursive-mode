@@ -1,0 +1,6 @@
+$ node scripts/link-dsh.mjs && tsc --noEmit
+[link-dsh] linked 0, already correct 15, unresolved 0
+tests/provider-model-policy.spec.ts(119,20): error TS2352: Conversion of type 'ObjectT<NoInfer<{ shellOnly: Schema<boolean, boolean, "defined">; repoRoot: Schema<string, string, "plain">; enforcement: Schema<ObjectS<NoInfer<{ preStep: Schema<"strict" | "advisory", "strict" | "advisory", "defined">; toolGuards: Schema<...>; tamper: Schema<...>; budgets: Schema<...>; }>>, ObjectT<...>, "plain">;...' to type '{ router: never; }' may be a mistake because neither type sufficiently overlaps with the other. If this was intentional, convert the expression to 'unknown' first.
+  Types of property 'router' are incompatible.
+    Type 'ObjectT<NoInfer<{ defaults: Schema<ObjectS<NoInfer<{ when_role_unconfigured: Schema<"ask" | "fallback-local", "ask" | "fallback-local", "plain">; when_cli_unavailable: Schema<"ask" | "fallback-local", "ask" | "fallback-local", "plain">; when_model_unknown: Schema<...>; allow_auto_assign_if_single_cli: Schema<...>; p...' is not comparable to type 'never'.
+[ELIFECYCLE] Command failed with exit code 2.

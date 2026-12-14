@@ -1,0 +1,20 @@
+npm warn Unknown env config "manage-package-manager-versions". This will stop working in the next major version of npm.
+
+ RUN  v2.1.9 D:/DEV/dsh-recursive-mode
+
+stdout | tests/zz-probe-emptyrepo.spec.ts > PROBE empty git repo > reports what the lint says
+gitRun(--git-dir)=".git"
+facts after deleting the ref: {"gitDir":".git","headSha":null,"branch":"main"}
+facts after commit (before deleting the ref): {"gitDir":".git","headSha":"7e214b73cca6b9e13bbeefdd53b0c8308d45c619"}
+LINTRUN errors:
+LINTRUN passed=true
+containing "not a git repository": 0
+
+ ✓ tests/zz-probe-emptyrepo.spec.ts (1 test) 3980ms
+   ✓ PROBE empty git repo > reports what the lint says 3974ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  19:20:24
+   Duration  8.26s (transform 1.55s, setup 0ms, collect 1.70s, tests 3.98s, environment 1ms, prepare 738ms)
+

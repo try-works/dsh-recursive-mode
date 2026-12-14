@@ -1,0 +1,34 @@
+npm warn Unknown env config "manage-package-manager-versions". This will stop working in the next major version of npm.
+
+ RUN  v2.1.9 D:/DEV/dsh-recursive-mode
+
+stdout | tests/zz-transcript.spec.ts > TRANSCRIPT > records the order through the live tool path
+########## ORDER OF WHAT THE CALLER SEES ##########
+ 1. WARN [recursive] tool guard (strict) allowed this call: transition gate (report-only) failed: phase doc must re-read effective inputs (## Effective Inputs Re-read) [REPORT ONLY: this did NOT refuse the call, which was ALLOWED - the transition gate reports and never changes a verdict, and its failure list is deliberately broader than this phase's requirements (it asks every phase doc to carry `## E
+ 2. OUT  Linting run: nongit-run
+ 3. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run: Unable to verify git diff basis: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git
+ 4. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run\00-worktree.md: Phase 0 diff basis is not executable: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git
+ 5. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run\00-worktree.md: Phase-sequence violation: '00-worktree.md' exists but prerequisite '00-requirements.md' is DRAFT (must be LOCKED first)
+ 6. OUT  - FAIL: 3
+ 7. OUT  [FAIL] Lint failed
+ 8. OUT  Linting run: nongit-run
+ 9. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run: Unable to verify git diff basis: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git
+10. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run\00-worktree.md: Phase 0 diff basis is not executable: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git
+11. OUT  [FAIL] E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run\00-worktree.md: Phase-sequence violation: '00-worktree.md' exists but prerequisite '00-requirements.md' is DRAFT (must be LOCKED first)
+12. OUT  - FAIL: 3
+13. OUT  [FAIL] Lint failed
+########## TOOL RESULT error field ##########
+{"isError":false,"content":[{"type":"text","text":"{\n  \"error\": \"RM5501 runtime: the recursive runtime refused the operation - Artifact 00-requirements.md does not meet the phase standard, so it was not locked: E:\\\\tmp\\\\rm-transcript-5PJGvK\\\\.recursive\\\\run\\\\nongit-run: Unable to verify git diff basis: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git - THIS IS AN ENVIRONMENT BLOCKER, NOT AN ARTIFACT DEFECT: the workspace is not a git repository, and the diff basis plus the lock hash are the tamper mechanism, so this phase cannot be locked until the run executes in a git repository with at least one commit. No edit to 00-requirements.md can clear it.. Next: fix the cause named in the detail and retry; a gate refusal names the artifact and its status.\"\n}"}],"value":{"error":"RM5501 runtime: the recursive runtime refused the operation - Artifact 00-requirements.md does not meet the phase standard, so it was not locked: E:\\tmp\\rm-transcript-5PJGvK\\.recursive\\run\\nongit-run: Unable to verify git diff basis: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git - THIS IS AN ENVIRONMENT BLOCKER, NOT AN ARTIFACT DEFECT: the workspace is not a git repository, and the diff basis plus the lock hash are the tamper mechanism, so this phase cannot be locked until the run executes in a git repository with at least one commit. No edit to 00-requirements.md can clear it.. Next: fix the cause named in the detail and retry; a gate refusal names the artifact and its status."}}
+########## the same refusal as recursive_lock renders it ##########
+RM5501 runtime: the recursive runtime refused the operation - Artifact 00-requirements.md does not meet the phase standard, so it was not locked: E:\tmp\rm-transcript-5PJGvK\.recursive\run\nongit-run: Unable to verify git diff basis: Unable to resolve baseline reference '76608a24a37c9ab31555ea1075c0d5b21a60cc2b': fatal: not a git repository (or any of the parent directories): .git - THIS IS AN ENVIRONMENT BLOCKER, NOT AN ARTIFACT DEFECT: the workspace is not a git repository, and the diff basis plus the lock hash are the tamper mechanism, so this phase cannot be locked until the run executes in a git repository with at least one commit. No edit to 00-requirements.md can clear it.. Next: fix the cause named in the detail and retry; a gate refusal names the artifact and its status.
+########## guard-decisions.jsonl (all) ##########
+{"at":"2026-10-11T11:45:48.861Z","runId":"nongit-run","tool":"recursive_lock","kind":"allow","rule":"transition","reason":"transition gate (report-only) failed: phase doc must re-read effective inputs (## Effective Inputs Re-read) [REPORT ONLY: this did NOT refuse the call, which was ALLOWED - the transition gate reports and never changes a verdict, and its failure list is deliberately broader than this phase's requirements (it asks every phase doc to carry `## Effective Inputs Re-read`, which the audited phases owe and phase 0 does not). The only refusal a lock call meets is the artifact's own phase standard, checked by the tool.]","transition":{"passed":false,"failures":["phase doc must re-read effective inputs (## Effective Inputs Re-read)"]}}
+
+ ✓ tests/zz-transcript.spec.ts (1 test) 1914ms
+   ✓ TRANSCRIPT > records the order through the live tool path 1909ms
+
+ Test Files  1 passed (1)
+      Tests  1 passed (1)
+   Start at  19:45:42
+   Duration  7.12s (transform 2.50s, setup 0ms, collect 3.24s, tests 1.91s, environment 1ms, prepare 565ms)
+

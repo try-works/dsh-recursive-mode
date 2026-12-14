@@ -1,0 +1,23 @@
+$ node scripts/link-dsh.mjs && node -e "require('node:fs').rmSync('lib',{recursive:true,force:true})" && tsc -p tsconfig.build.json && tsdown
+[link-dsh] linked 0, already correct 15, unresolved 0
+ℹ tsdown v0.22.14 powered by rolldown v1.2.12
+ℹ config file: D:\DEV\dsh-recursive-mode\tsdown.config.ts 
+ℹ entry: src/index.ts
+ℹ target: es2022
+ℹ tsconfig: tsconfig.json
+
+ WARN  `external` is deprecated. Use `deps.neverBundle` instead.
+
+ℹ entry: src/client/index.ts
+ℹ target: es2022
+ℹ tsconfig: tsconfig.json
+
+ WARN  `external` is deprecated. Use `deps.neverBundle` instead.
+
+ℹ Build start
+ℹ [CJS] lib\client.js  139.91 kB │ gzip: 37.95 kB
+ℹ [CJS] 1 files, total: 139.91 kB
+✔ Build complete in 312ms
+ℹ [ESM] lib\index.js  695.01 kB │ gzip: 200.73 kB
+ℹ [ESM] 1 files, total: 695.01 kB
+✔ Build complete in 464ms

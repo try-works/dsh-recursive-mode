@@ -1,0 +1,102 @@
+  /* ======================= 9. THE FOUR CROSS-ROW LANES =================== */
+  /**
+   * ⚠ THE LEVELS BELOW ARE SOLVED, AND EVERY ALTERNATIVE WAS REFUSED BY ARITHMETIC RATHER THAN BY
+   * TASTE. A run in the band between the rows is crossed by:
+   *   · any SOURCE stub inside its x-span that reaches DEEPER than the run (stubs descend from
+   *     row 1 down to their own level), and
+   *   · any TARGET stub inside its x-span that STARTS ABOVE the run (stubs descend from their own
+   *     level into row 2).
+   * Solving the four lanes against those two rules, and against the three x-positions each node's
+   * free strip allows, gives — from the row downwards:
+   *
+   *   level 0   03-implementation-summary -> 04-test-summary  (column 5 -> 4)
+   *   level 1   02-to-be-plan -> 05-manual-qa                 (column 4 -> 3)
+   *   level 2   02-to-be-plan -> 03.5-code-review             (column 4 -> 5)
+   *
+   * and the two remaining cross-row edges need no level at all, because both of their ends are in
+   * ONE column: 02-to-be-plan -> 04-test-summary (column 4 -> 4) and the row-boundary spine drawn
+   * above (column 5 -> 5).
+   *
+   * ⚠ LEVELS 0 AND 2 ARE THE ONE PAIR THAT CANNOT BE SEPARATED: their arrows swap columns, so they
+   * cross like two one-way streets between the same two junctions. That single bridge is DECLARED
+   * to the engine — named on the level-2 run, which is reserved after the level-0 target stub it
+   * meets — and re-derived by `check-workflow-map.mjs`, which accepts a declared pair only when it
+   * is a real containment or a touch within ONE stroke width. Every other pair, including all the
+   * pairs the naive interval rule calls "nested", is clean.
+   */
+  const X46 = needColumn(idxOf[L46.from], 0, 'the lane out of ' + L46.from)
+  const X47 = needColumn(idxOf[L47.from], 1, 'the straight-down lane out of ' + L47.from)
+  const X48 = needColumn(idxOf[L48.from], 2, 'the lane out of ' + L48.from)
+  const X57 = needColumn(idxOf[L57.from], 2, 'the lane out of ' + L57.from)
+  const T46 = round(nodeX(idxOf[L46.to]) + 6)
+  const T48 = round(nodeX(idxOf[L48.to]) + 6)
+  const T57 = round(nodeX(idxOf[L57.to]) + 152)
+  for (const [x, i, what] of [[T46, idxOf[L46.to], L46.to], [T48, idxOf[L48.to], L48.to], [T57, idxOf[L57.to], L57.to]]) {
+    if (!(x >= nodeX(i) && x <= nodeRight(i))) throw new Error('overview chart: the arrival of ' + what + ' is not on its own node')
+  }
+  /* ⚠ FOUR COORDINATE FACTS THE LEVEL ORDER RESTS ON, ASSERTED. Each would otherwise be a stroke
+     drawn through another stroke that only a reader would notice.
+       1. THE STRAIGHT-DOWN LANE SITS BETWEEN THE TWO LANE SOURCES OUT OF ITS OWN NODE. Its stroke
+          crosses the whole band, so it is outside the level-2 run (which goes right, to the column
+          above) only if X47 < X46, and outside the level-1 run (which goes left from X48) only if
+          X47 > X48. Both at once is what the free strip's three columns are assigned for.
+       2. THE LEVEL-0 RUN CLEARS IT, with room for its own arrowhead.
+       3. THE ROW-BOUNDARY SPINE IS OUTSIDE THE LEVEL-0 RUN, or the wrap would be crossed too.
+       4. THE BRIDGE IS REAL: the level-2 run's target stub lands fully inside the level-0 run's
+          x-span, which is what makes the declared pair a five-by-five touch and not a partial
+          overlap the checker would refuse. */
+  if (!(X48 < X47 && X47 < X46)) {
+    throw new Error('overview chart: the straight-down lane must sit between the two lane sources, got ' + X48 + ' / ' + X47 + ' / ' + X46)
+  }
+  if (!(T57 > X47 + 2 * SEQ_HALF + LINE_PAD + 2)) {
+    throw new Error('overview chart: the level-0 run would cross the straight-down lane out of ' + L47.from)
+  }
+  if (!(WRAP_X > X57)) throw new Error('overview chart: the row-boundary spine would be crossed by the level-0 run')
+  if (!(T46 - SEQ_HALF >= T57 && T46 + SEQ_HALF <= X57)) {
+    throw new Error('overview chart: the level-2 arrival at ' + T46 + ' is not inside the level-0 run ' + T57 + '..' + X57
+      + ', so the declared bridge would not be the five-by-five touch the checker accepts')
+  }
+
+  /* LEVEL 0, drawn first: the level-2 run declares its bridge against THIS lane's target stub, and
+     a declaration can only name a box that already exists. */
+  const pending = []
+  const l57Dash = L57.kind === 'conditional'
+  const l57Line = l57Dash ? 'dg-line-cond' : 'dg-line'
+  const l57Run = ruleH(T57, midY(0), round(X57 - T57), l57Line, 'lane ' + L57.from + ' -> ' + L57.to)
+  ruleV(X57, rowABottom, round(midY(0) - rowABottom), l57Line, 'stub cross out ' + L57.from, l57Run)
+  const l57StubT = ruleV(T57, midY(0), round(rowBTop - HEAD_L - midY(0)), l57Line, 'stub cross in ' + L57.to, l57Run)
+  head([[T57, rowBTop], [round(T57 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T57 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    l57Dash ? 'dg-head-cond' : 'dg-head', 'lane arrow ' + L57.to, l57StubT)
+  pending.push([short(L57.from) + (l57Dash ? ' · when present' : ''), round(midY(0) + LINE_PAD + 1), round(T57 + 10)])
+
+  /* LEVEL 1, and the straight-down lane. 02-to-be-plan -> 04-test-summary has both ends in column
+     4, so it is one stroke with an arrowhead on it and no run at all. */
+  const l48Run = ruleH(T48, midY(1), round(X48 - T48), 'dg-line', 'lane ' + L48.from + ' -> ' + L48.to)
+  ruleV(X48, rowABottom, round(midY(1) - rowABottom), 'dg-line', 'stub cross out ' + L48.from, l48Run)
+  const l48StubT = ruleV(T48, midY(1), round(rowBTop - HEAD_L - midY(1)), 'dg-line', 'stub cross in ' + L48.to, l48Run)
+  head([[T48, rowBTop], [round(T48 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T48 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L48.to, l48StubT)
+  pending.push([short(L48.from), round(midY(1) + LINE_PAD + 1), round(T48 + 10)])
+
+  const l47Run = ruleV(X47, round(rowABottom + HEAD_L), round(rowBTop - rowABottom - HEAD_L), 'dg-line', 'lane ' + L47.from + ' -> ' + L47.to)
+  head([[X47, rowBTop], [round(X47 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(X47 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L47.to, l47Run)
+  pending.push([short(L47.from), round(midY(0) + LINE_PAD + 1), round(X47 + 10)])
+
+  /* LEVEL 2, AND THE BRIDGE. The run itself declares the pair: it is reserved after the level-0
+     target stub it meets, and it stops exactly on that stub's left edge, so the two reserved boxes
+     touch and the drawn strokes join without a corner exemption being spent on either of them. */
+  const l46Run = ruleH(X46, midY(2), round(T46 - LINE_PAD - X46), 'dg-line', 'lane ' + L46.from + ' -> ' + L46.to, l57StubT)
+  ruleV(X46, rowABottom, round(midY(2) - rowABottom), 'dg-line', 'stub cross out ' + L46.from, l46Run)
+  const l46StubT = ruleV(T46, midY(2), round(rowBTop - HEAD_L - midY(2)), 'dg-line', 'stub cross in ' + L46.to)
+  head([[T46, rowBTop], [round(T46 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T46 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L46.to, l46StubT)
+  pending.push([short(L46.from), round(midY(2) + LINE_PAD + 1), round(T46 + 10)])
+
+  /* The four labels, placed after all five strokes are reserved rather than as each one is drawn:
+     a label is the one mark a stroke cannot cover, so its slot has to be solved against every
+     stroke that will exist. They are required, not optional — each of the four names the shortest,
+     least obvious edge in the picture and is the only text that identifies its own run. */
+  const placed = pending.filter(([text, labelY, from]) => putLabel(text, labelY, from, round(GRID_R - 8), true) !== null)
+  if (placed.length !== 4) throw new Error('overview chart: only ' + placed.length + ' of the four cross-row lane labels were placed')
+

@@ -1,0 +1,2107 @@
+import { Service, type Context } from '@deepseek-ai/cordis'
+import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { lintRun } from './ts-lint.ts'
+import { requirementsContent, worktreeContent, laterPhaseContent, detectGitContext, RUN_SCAFFOLD_DIRS, type GitContext } from './init-templates.ts'
+import { foldRun, getMdFieldValue, pendingWork, resolveRunDir } from './status.ts'
+import {
+  getLockStatus,
+  PHASE_SEQUENCE,
+  getNextLegalPhase,
+  getPrerequisiteBlockers,
+  getStaleDownstreamPhases,
+  invalidateReceipt,
+  lockHashFromContent,
+  validateReceiptChain,
+  writeReceipt,
+  type ReceiptChainResult,
+} from './lock.ts'
+import type { PendingWorkItem, RecursiveStatusResult } from './types.ts'
+import { findOperation, countOperations, operationId, recordOperation } from './identity.ts'
+import { createHookRegistry, type HookRegistry } from './hooks.ts'
+import { runTracked, abortReason, type JobsRegistryLike } from './jobs-runner.ts'
+import { resolveSubagentTarget } from './role-route.ts'
+import { checkModelChoice, describeInventory, type LlmInventoryLike } from './model-inventory.ts'
+import { recordJobRun } from './job-log.ts'
+import { toolError } from './errors.ts'
+import { readGuardDecisions, type GuardDecisionRecord } from './guard-log.ts'
+import { resolveControlPlaneRoot, type WorkspaceRegistryLike } from './workspace.ts'
+import { phaseRulesFor, GIT_REQUIRED_NOTICE, type PhaseRules } from './phase-rules.ts'
+import { closeoutReport, writeCloseoutReceipt } from './closeout-report.ts'
+import { readScratch, writeScratch, appendScratch, type ScratchTarget } from './scratch.ts'
+import { buildReviewBundle, type ReviewBundleInput } from './review.ts'
+import { readMemoryEntries, retrieveMemory, renderMemorySection, selectMemory } from './memory.ts'
+import { readFeedback, recordInjection, recordMemoryRead, settleInjections } from './memory-feedback.ts'
+import { runPhase8Trigger, resolveExtractor, spawnExtractorRunner, phase8MemoryLockRefusal } from './training.ts'
+import { buildAskQuestion, GATE_DEFAULT_ARTIFACT, pendingGateFor } from './recursive_ask.tool.ts'
+import { contractDigest } from './policy.ts'
+import type { WorkflowEngineLike } from './workflow-audit.ts'
+import { createHandoff, createChildBrief, replyPath, childScratchPath, buildDelegationPrompt, type HandoffInput, type ChildBriefInput } from './handoff.ts'
+import { loadRouterPolicy, routerPolicyPath, resolveRole, capabilityProbe, delegationDecisionBasis, type RouterPolicy, type RouterPolicyOverrides, type SubagentProviderLike, type RouteDecision, type CapabilityProbe } from './router.ts'
+import { delegate, delegateContinuable, drainContinuableChildren, remainingDepthFor, validateReferences, referencesFromResult, writeActionRecord, evaluateDelegationResult, reviewOutputSchema, defaultReviewToolFilter, type SubagentsRuntimeLike, type SubagentStartRequestLike, type SubagentResultLike, type Reference, type ActionRecordInput, type ContinuableDelegationLike, type SubagentParentHandle } from './delegation.ts'
+import { validateTransition, coupleGateBlockToGoal, type PhaseTransitionIntent, type RecursivePhaseState, type GateCheckResult } from './lifecycle.ts'
+import { resolveEnforcementConfig, DEFAULT_ENFORCEMENT, evaluateToolGuard, detectTamper, type EnforcementConfig, type ToolGuardDecision, type ToolExecLike } from './enforcement.ts'
+import type { Session } from '@deepseek-ai/dsh-session'
+import { renderRecursivePolicy, type PolicyContext } from './policy.ts'
+import { snapshotWorkspace } from './snapshot.ts'
+import { createLinkedWorktree, promoteBranch, listWorktrees, defaultWorktreeBranch, type CreateWorktreeResult, type PromoteBranchResult } from './worktree.ts'
+import { changedPaths, gitFacts } from './git-context.ts'
+import { syncRunGoal, blockRunGoal, resumeRunGoal, type GoalServiceLike, type SyncResult } from './goals-projection.ts'
+import {
+  RUN_START_APPROVE,
+  RUN_START_ARTIFACT,
+  RUN_START_GATE_ID,
+  RUN_START_MARKER,
+  RUN_START_NOT_APPROVED,
+  readRunStartApproval,
+  runStartArtifactPath,
+} from './run-start.ts'
+import { auditToPass, renderTaskHistory, type TeamRuntimeLike, type AuditToPassResult, type TeamCallerHandle, type TeamTaskViewLike, type AuditRoundOutcome } from './teams-loop.ts'
+import type { ContinuableChildId, ContinuableMessageId } from './delegation.ts'
+import { runChildIds } from './settlement.ts'
+
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    recursive: RecursiveRuntime
+  }
+}
+
+export interface LockArtifactResult {
+  artifact: string
+  runId: string
+  status: string
+  lockedAt: string | null
+  lockHash: string | null
+  receipt?: unknown
+  blockers: string[]
+}
+
+export interface LintArtifactResult {
+  artifact: string
+  runId: string
+  errors: string[]
+  warnings: string[]
+  passed: boolean
+}
+
+/**
+ * PHASE 0 — the structural seam for the host's human-question channel (`ctx.userQuestions`).
+ *
+ * Declared here as a minimal seam for the same reason as every other harness touchpoint in this plugin:
+ * the live `UserQuestionService` satisfies it structurally, so the plugin never imports the host package,
+ * and a test can drive the run-start gate with a fake that behaves like the real one. The error case is
+ * part of the contract, not an afterthought: the real `ask()` REJECTS (NO_PROVIDER / CALLER_NOT_LIVE /
+ * ASK_ABORTED) instead of resolving with something that could be mistaken for an answer, which is what
+ * lets `recursive_ask` fail closed rather than invent an approval.
+ */
+export interface UserQuestionsLike {
+  ask(request: {
+    questions: Array<{ id: string; header?: string; question: string; options?: Array<{ label: string; description?: string }> }>
+    agent?: unknown
+    signal?: AbortSignal
+    /** Links the card to the tool call that asked, the way plan-mode's exit does. */
+    wait?: { callId?: unknown }
+  }): Promise<{ answers: Array<{ id: string; selected: string[]; custom?: string }> }>
+}
+
+/**
+ * T15 (G): the folded status PLUS the rolling guard-decision evidence. Declared
+ * as an intersection rather than by editing RecursiveStatusResult/foldRun — the
+ * fold's own shape is parity-asserted and stays exactly as it was.
+ */
+export type RecursiveStatusWithGuardDecisions = RecursiveStatusResult & {
+  guardDecisions?: GuardDecisionRecord[]
+  /**
+   * T18: unresolved in-flight work, derived from the run directory on every call.
+   * Always present (empty when nothing is in flight) so consumers need no null
+   * check, and non-empty explains a `RM4403` lock refusal.
+   */
+  pendingWork?: PendingWorkItem[]
+  /**
+   * T32: the receipt-chain verdict, derived read-only on every call. Always present
+   * so a caller can read `ok` without a null check; non-empty `breaks` names the
+   * first broken link. This is what makes a spliced or edited chain VISIBLE rather
+   * than merely detectable in a test.
+   */
+  receiptChain?: ReceiptChainResult
+  /**
+   * T22: the local identifier of the policy section's STABLE prefix.
+   *
+   * Surfaced so "did the contract change under me?" is answerable from the status alone — the same
+   * digest the prompt carries, so a reader can compare them without re-rendering anything. It is an
+   * IDENTIFIER, not a cache directive: whether any provider caches the prefix is provider-side and
+   * unverified, which is why the item's "largest cost lever" label was withdrawn.
+   */
+  contractDigest?: string
+}
+
+/** How many recent decisions to read from the log before scoping to one run. */
+const GUARD_DECISION_READ_LIMIT = 200
+
+/**
+ * T28: the delegating agent's own delegation depth, read structurally rather than by
+ * importing the harness's `delegationDepthOf`. The plugin already models every
+ * harness touchpoint as a minimal structural seam, and this keeps that convention —
+ * an absent depth means top level, which is the safe reading for a budget.
+ */
+function parentDepthOf(parent: unknown): number {
+  const depth = (parent as { options?: { subagentDepth?: unknown } } | null | undefined)?.options?.subagentDepth
+  return typeof depth === 'number' && Number.isSafeInteger(depth) && depth > 0 ? depth : 0
+}
+
+/**
+ * What this runtime reads from the calling agent — the same structural seam the harness's
+ * `SubagentParentHandle` (`./delegation.ts`) uses, plus the `id` a native job needs as its owner.
+ *
+ * The live `Agent` satisfies it: `exec.agent`, which every tool in this plugin already passes, carries
+ * both `id` and `session.header.cwd`. Declaring it once keeps the runtime's agent parameter from being
+ * re-spelled at eight call sites, and lets `agentOwner` be the single place the owner is derived.
+ */
+export interface AgentLike {
+  readonly id?: string
+  readonly session?: { readonly header?: { readonly cwd?: string } }
+}
+
+/**
+ * The one field a native job needs from a caller: the owning session id.
+ *
+ * ⚠ ESTABLISHED FROM THE HARNESS'S OWN CONTRACT, not guessed. `JobSpec.owner` is a `SessionId`
+ * (`packages/jobs/jobs/src/types.ts`), and `LocalJobRegistry.start` resolves it with
+ * `agents.get(spec.owner)` (`packages/jobs/jobs-local/src/index.ts`) — the live AGENT REGISTRY lookup,
+ * so the value must be the id that registry is keyed by (`brandString<SessionId>` in
+ * `packages/core/agent/src/index.ts`). What the registry then asks is whether an attached job
+ * controller serves that owner's SCOPE (`servesOwner` → `scopeOf(owner.ctx)`), which is why an
+ * omitted owner checks only the GLOBAL layer: a preset's realm-scoped `tool-jobs` controller is not
+ * there, and `start` refuses with "no job controller serves this agent".
+ *
+ * ⚠ THE `id` IS OPTIONAL HERE BECAUSE THE LIVE OBJECT MAY NOT CARRY ONE, and passing a non-answer is
+ * worse than passing none: an id the registry cannot resolve throws "session "…" has no live agent".
+ * `undefined` reproduces exactly the pre-existing behaviour, so this helper can only ever improve a
+ * call, never make one worse. The other tools that hand an agent to a host service use the same
+ * shape — `tool-pwsh` passes `...(exec.agent ? { owner: exec.agent.id } : {})`, and `tool-subagent`
+ * passes `owner: parent.id`.
+ */
+function agentOwner(agent: AgentLike | null | undefined): string | undefined {
+  const id = agent?.id
+  return typeof id === 'string' && id !== '' ? id : undefined
+}
+
+/** How many of that run's decisions the status surface carries. */
+const GUARD_DECISION_SURFACE_LIMIT = 20
+
+const ARTIFACT_STUB = {
+  '00-requirements.md': ['Run: ', 'Phase: 0', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '00-worktree.md': ['Run: ', 'Phase: 0 (Worktree)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '01-as-is.md': ['Run: ', 'Phase: 1 (AS-IS)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '02-to-be-plan.md': ['Run: ', 'Phase: 2 (TO-BE Plan)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '03-implementation-summary.md': ['Run: ', 'Phase: 3 (Implementation)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '04-test-summary.md': ['Run: ', 'Phase: 4 (Test Summary)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '05-manual-qa.md': ['Run: ', 'Phase: 5 (Manual QA)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '06-decisions-update.md': ['Run: ', 'Phase: 6 (Decisions Update)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '07-state-update.md': ['Run: ', 'Phase: 7 (State Update)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+  '08-memory-impact.md': ['Run: ', 'Phase: 8 (Memory Impact)', 'Status: DRAFT', 'Workflow version: recursive-mode-audit-v2', 'Inputs: none', 'Outputs: none', 'Scope note: '],
+}
+
+export class RecursiveRuntime extends Service {
+  /** Recursive-mode runtime service. Owns run-state reads + lock/init/lint operations. */
+
+  constructor(ctx: Context, config: { repoRoot?: string; workspaceRegistry?: WorkspaceRegistryLike; goals?: GoalServiceLike | null; jobs?: JobsRegistryLike | null; subagents?: SubagentsRuntimeLike | null; workflow?: WorkflowEngineLike | null } = {}) {
+    super(ctx, 'recursive')
+    this.repoRoot = config.repoRoot ?? process.cwd()
+    this.workspaceRegistry = config.workspaceRegistry ?? null
+    this.goalsService = config.goals ?? null
+    // T10: the native jobs registry is OPTIONAL. Absent, long operations run inline and say
+    // so; see `runTracked` for why that is better than refusing to work without a board.
+    this.jobs = config.jobs ?? null
+    // T39: the subagents seam, resolved at the COMPOSITION like the other optional services.
+    this.subagentsSeam = config.subagents ?? null
+    // T2: the workflow engine, likewise.
+    this.workflow = config.workflow ?? null
+  }
+
+  /**
+   * T10: the native jobs registry, when the composition mounts one.
+   *
+   * ⚠ NOT `readonly`, unlike a constructor-only seam would be: `attachJobs` below replaces it when the
+   * registry is mounted after this plugin applies (see that method for why that is not optional). */
+  private jobs: JobsRegistryLike | null
+
+  /**
+   * PHASE 0 — attach the goals service after construction.
+   *
+   * The composition resolves `goals` with ONE `ctx.get` at apply time and passes it to the constructor,
+   * which is fine for a service that is already mounted. This seam exists for the two cases that pattern
+   * cannot cover: a composition that mounts `goals` later (the same late-attach reason `attachSubagents`
+   * and `attachLlmInventory` exist), and a test that needs the REAL runtime wired to a structural fake —
+   * a fake passed through the plugin's Config is dropped, because the Config schema is the settings
+   * namespace and strips keys it does not declare.
+   */
+  attachGoals(service: GoalServiceLike | null): void {
+    this.goalsService = service
+  }
+
+  /**
+   * T23 — write a gate's answer into an artifact as a marker line.
+   *
+   * ⚠ REPLACED IN PLACE when the artifact already carries that gate's marker: two `TDD Mode:` lines
+   * would leave two answers to one question and make "what was decided?" depend on which a reader
+   * found first. The write is confined to the run directory, and an artifact that does not exist is
+   * CREATED — a decision recorded nowhere is not recorded.
+   */
+  recordAskAnswer(root: string, runId: string, artifact: string, marker: string): { path: string; replaced: boolean } {
+    const dir = join(root, '.recursive', 'run', runId)
+    const path = join(dir, artifact)
+    const label = marker.slice(2).split(':')[0].trim()
+    let content = ''
+    try {
+      content = readFileSync(path, 'utf8')
+    } catch {
+      // A missing artifact is created below, so the decision still has somewhere to live.
+    }
+    const lines = content === '' ? [] : content.replace(/\n$/, '').split('\n')
+    const at = lines.findIndex((line) => line.startsWith('- ' + label + ':'))
+    const replaced = at >= 0
+    if (replaced) lines[at] = marker
+    else lines.push(marker)
+    mkdirSync(dir, { recursive: true })
+    writeFileSync(path, lines.join('\n') + '\n', 'utf8')
+    return { path, replaced }
+  }
+
+  /**
+   * T2: the workflow engine, when the composition mounts one.
+   *
+   * OPTIONAL like every other seam here — without it an audit fan-out reports that it could not be
+   * orchestrated rather than pretending a fan-out happened. The engine's `workflow/*` events are
+   * observe-only, so this is used to START a run and await its result, never to drive one.
+   */
+  private readonly workflow: WorkflowEngineLike | null
+
+  /**
+   * T39: the subagents seam the composition mounted, used when a caller does not pass one.
+   *
+   * ⚠ WHY THIS EXISTS, measured rather than assumed: `recursive_review.tool.ts` — the ONLY
+   * production caller of `delegateReview` — passes **no `subagents`** at its call site, and
+   * `delegateReview` reports *"no ctx.subagents runtime available (self-audit fallback)"* when
+   * the input lacks one. So on a composition that HAS the service, the review tool's rounds
+   * never reached a child at all, and the fallback message blamed a missing runtime that was
+   * in fact mounted. Resolving the seam here fixes the wiring without asking every call site to
+   * remember, while an explicit `input.subagents` still wins for a test or a narrower caller.
+   */
+  private subagentsSeam: SubagentsRuntimeLike | null
+  /** FU-19: the host's provider/model inventory, or null when no llm service is mounted. */
+  private llmInventory: LlmInventoryLike | null = null
+
+  /**
+   * ⚠ THE JOBS SEAM, ATTACHABLE AFTER CONSTRUCTION — the THIRD time this plugin needed the same shape,
+   * and the first time it cost a frozen run.
+   *
+   * `apply` resolves the registry with ONE `ctx.get('jobs')` and passes it to the constructor, which is
+   * only a fast path: a composition that mounts the registry from a LATER loader layer leaves the
+   * runtime holding `null`, and nothing re-resolves it. `attachSubagents` and `attachLlmInventory` exist
+   * for exactly that reason, and `agentTeams` needed a `ctx.inject` row as well (FIX 1 in `src/index.ts`),
+   * so this follows the established shape rather than inventing one.
+   *
+   * ⚠ IDEMPOTENT, AND THE CONSTRUCTOR ARGUMENT WINS. "Last attach wins" would be wrong HERE, and the
+   * difference from the sibling seams is deliberate: `jobs` is the one seam that is ALSO a constructor
+   * argument, and `ctx.get` resolves services by INHERITANCE, so an unrelated registry visible in the
+   * context could silently replace the exact one a caller passed. The late attach therefore fills the
+   * seam ONLY when nothing has filled it — which is precisely the case that was broken (a registry
+   * mounted after this plugin applied, while the one-shot `ctx.get` had returned undefined) — and the
+   * guard is repeated per invocation, so a refresh of the injecting fiber cannot accumulate anything.
+   */
+  attachJobs(jobs: JobsRegistryLike | null): void {
+    if (this.jobs !== null) return
+    this.jobs = jobs
+  }
+
+  /** What the composition attached, for a caller that needs to report or assert it. */
+  attachedJobs(): JobsRegistryLike | null {
+    return this.jobs
+  }
+
+  /**
+   * ⚠ FU-9 — ATTACH THE SEAM WHEN THE SERVICE APPEARS, not only when this plugin happens to apply.
+   *
+   * The composition resolved the seam with a ONE-SHOT `ctx.get('subagents')` at apply time, and a live run
+   * showed what that costs: the review fell back to self-audit, the action record said
+   * `Execution Mode: self-audit (continuable)` and `Status: failed`, and **no child was ever started** — while
+   * the child DIRECTORY existed all along, because the plugin writes its own brief before calling any service.
+   * I read the directory and built a host-limitation story on top of it; the record said otherwise.
+   *
+   * If the subagents service is mounted by a later loader layer, a one-shot get returns undefined and nothing
+   * re-resolves it. `ctx.inject(['subagents'], …)` is the harness's own pattern for exactly this, and calling
+   * this method from there makes the seam arrive whenever it arrives. Idempotent: the last attach wins, which
+   * is what a re-apply after a reload wants.
+   */
+  attachSubagents(seam: SubagentsRuntimeLike | null): void {
+    this.subagentsSeam = seam
+  }
+
+  /**
+   * ⚠ FU-19 — THE LLM INVENTORY SEAM, resolved the same late-attaching way the subagents seam is and for the same
+   * measured reason: a one-shot `ctx.get` at apply time misses a service mounted by a later layer.
+   *
+   * Null is a legitimate value and it is NOT treated as "no models exist" — `describeInventory(null)` reports a
+   * named unavailability, and `checkModelChoice` turns that into the `unverified` verdict. A missing inventory
+   * therefore never silently approves a model and never silently replaces one.
+   */
+  attachLlmInventory(seam: LlmInventoryLike | null): void {
+    this.llmInventory = seam
+  }
+
+  /** What the composition attached, for a caller that needs to report or assert it. */
+  attachedSubagents(): SubagentsRuntimeLike | null {
+    return this.subagentsSeam
+  }
+
+  /**
+   * ⚠ FU-9 — THE ROUTER'S PROVIDER MAP, BUILT FROM THE SEAM THAT IS ALREADY ATTACHED.
+   *
+   * `router.ts` returns the NATIVE tier for the first of `[role, 'spawn', 'fork', 'dsh-sdk']` present in this
+   * map. Handed `{}` it tried the external CLI route (null in the default policy) and fell to the policy
+   * fallback — self-audit — with a message naming neither. The router already preferred native; nobody ever
+   * gave it a name. A live review self-audited for five rounds because of it.
+   *
+   * `SubagentProviderLike` is only a DESCRIPTOR (`{ name, capabilities? }`), so a provider is registered by
+   * ASKING the service for it rather than by wrapping it. A service that cannot enumerate yields an empty map
+   * and the previous behaviour, which is the correct degradation rather than a guess about the shape.
+   */
+  private providerMapFromSeam(): Record<string, SubagentProviderLike> {
+    const seam = this.subagentsSeam
+    this.lastProviderNames = []
+    if (seam === null) return {}
+    const map: Record<string, SubagentProviderLike> = {}
+    // ⚠ ASK THE SERVICE WHAT IT HAS, FIRST. The previous version only probed three invented names and
+    // registered whatever came back — and the live record then said `provider spawn`, so the router faithfully
+    // returned a name the host does not serve and `start('spawn', …)` produced NOTHING. A name this plugin made
+    // up is not a provider the host knows, and the difference is a child that runs versus a silent no-op.
+    try {
+      const listed = seam.list?.()
+      if (Array.isArray(listed)) {
+        for (const entry of listed) {
+          if (typeof entry === 'string' && entry !== '') map[entry] = { name: entry }
+          else if (entry !== null && typeof entry === 'object' && typeof (entry as { name?: unknown }).name === 'string') {
+            const named = entry as { name: string } & SubagentProviderLike
+            map[named.name] = named
+          }
+        }
+      }
+    } catch {
+      // A service that cannot enumerate is not an error: the probes below are the fallback, not the plan.
+    }
+    // The probes stay as a FALLBACK for a service that exposes getProvider but no list. Whatever they return is
+    // registered under the name ASKED FOR, which is only sound because the name came from a real lookup.
+    for (const name of ['spawn', 'fork', 'dsh-sdk']) {
+      if (map[name] !== undefined) continue
+      try {
+        const found = seam.getProvider?.(name)
+        if (found !== undefined && found !== null) map[name] = found as SubagentProviderLike
+      } catch {
+        // An unavailable name is not an error: the next candidate still gets its turn.
+      }
+    }
+    this.lastProviderNames = Object.keys(map)
+    return map
+  }
+
+  /** The provider names the last `providerMapFromSeam` call registered, for the record and for assertions. */
+  private lastProviderNames: string[] = []
+
+  /** What the router could choose from, so a failure can say whether the name it used was ever on offer. */
+  knownProviderNames(): string[] {
+    return this.lastProviderNames
+  }
+
+  private readonly repoRoot: string
+  private readonly workspaceRegistry: WorkspaceRegistryLike | null
+  private goalsService: GoalServiceLike | null
+  /**
+   * T27 — the hook registry, EXPOSED so a sibling plugin can participate in a run
+   * without patching this one:
+   *
+   *     ctx.recursive.hooks.register('pre_trigger', { name: 'my-check', priority: 10, run })
+   *
+   * That is the whole point of the item: the plugin's own enforcement will be
+   * re-expressed as built-in hooks on this same registry, so a sibling and a built-in
+   * are peers — same ordering rules, same failure policy, same audit trail — rather
+   * than one being privileged code and the other a guest.
+   *
+   * Public and created eagerly: a registry that has to be "got" before it can be used
+   * is a registry whose ordering depends on when someone remembered to fetch it.
+   */
+  readonly hooks: HookRegistry = createHookRegistry()
+
+  /**
+   * T7 — router overrides from the settings namespace. Kept beside the config rather than
+   * merged into the file so the workspace's `recursive-router.json` stays the declarative
+   * source: `loadRouterPolicy` reads the file and lays these on top.
+   */
+  private _routerOverrides: RouterPolicyOverrides | undefined = undefined
+
+  /** T7: set (or clear) the router overrides. Called from `apply` on every plugin load. */
+  setRouterOverrides(overrides: RouterPolicyOverrides | undefined): void {
+    this._routerOverrides = overrides
+  }
+
+  private _enforcementConfig: EnforcementConfig | null = null
+
+  /**
+   * T3 (agentTeams task loop): run the audit→repair→re-audit state machine on
+   * ONE durable team task. The `teams` seam (live `ctx.agentTeams`) is injected
+   * per-call so the loop stays unit-testable; `runAuditRound` is the caller's
+   * round executor (live usage wires T4's continuable delegation). Locking the
+   * phase artifact is `lockPhase` — the loop NEVER locks before an APPROVE.
+   */
+  async auditToPass(input: {
+    teams: TeamRuntimeLike
+    caller: TeamCallerHandle
+    root: string
+    runId: string
+    phase: string
+    artifact: string
+    agent?: AgentLike | null
+    runAuditRound: (round: number, task: TeamTaskViewLike) => Promise<AuditRoundOutcome>
+    blockedBy?: readonly string[]
+    writeScopes?: readonly string[]
+    reviewerName?: string
+    maxRounds?: number
+    waitTimeoutMs?: number
+  }): Promise<AuditToPassResult & { history?: string; lock?: LockArtifactResult }> {
+    const { teams, caller, runId, phase, artifact, runAuditRound, agent } = input
+    let lockResult: LockArtifactResult | undefined
+    const lockPhase = async () => { lockResult = await this.lockArtifact(runId, artifact, false, agent) }
+    const result = await auditToPass({
+      teams,
+      caller,
+      runId,
+      phase,
+      blockedBy: input.blockedBy,
+      writeScopes: input.writeScopes,
+      reviewerName: input.reviewerName,
+      maxRounds: input.maxRounds,
+      waitTimeoutMs: input.waitTimeoutMs,
+      runAuditRound,
+      lockPhase,
+    })
+    const report: AuditToPassResult & { history?: string; lock?: LockArtifactResult } = {
+      ...result,
+      history: renderTaskHistory(result.taskView, result.rounds),
+    }
+    if (lockResult !== undefined) report.lock = lockResult
+    return report
+  }
+
+  /**
+   * PHASE 0 — read a run's start approval from its own Phase 0 artifact.
+   *
+   * The approval is a DURABLE line in `.recursive/run/<runId>/00-requirements.md`, not a value held in
+   * memory, for the reason every other gate here is durable: a decision that only exists in a session
+   * cannot be cited, and cannot survive the session it was made in. Read-only; asking changes nothing.
+   */
+  readRunStartApproval(root: string, runId: string): { approved: boolean; artifact: string; reason: string } {
+    return readRunStartApproval(root, runId)
+  }
+
+  /**
+   * PHASE 0 — the harness's blocking human-question channel (`ctx.userQuestions`), when this composition
+   * mounts one.
+   *
+   * ⚠ WHY THE PLUGIN REACHES FOR THIS AT ALL. The other three gates answer through a question card and a
+   * relayed label, which is fine for a decision the workflow acts on later. STARTING A RUN is different:
+   * the first human turn is the only place the harness can say "arming this goal means autonomous rounds"
+   * BEFORE arming it. This channel is the same one plan-mode's exit uses; `ask()` resolves only with a
+   * real answer from a real person, and it THROWS when there is no answerer or no live root agent. So the
+   * absence of this service cannot be papered over: `recursive_ask` refuses the run-start gate and names
+   * the missing channel (RM5502).
+   */
+  private userQuestions: UserQuestionsLike | null = null
+
+  /** Late-bind the human-question channel when the composition mounts it. */
+  attachUserQuestions(service: UserQuestionsLike | null): void {
+    this.userQuestions = service
+  }
+
+  /** The human-question channel this composition mounted, or null. */
+  get userQuestionsChannel(): UserQuestionsLike | null {
+    return this.userQuestions
+  }
+
+  /**
+   * T1 (goals projection): project the run into the native goals service so it is
+   * a first-class durable, resumable, blockable object. Best-effort — the run's
+   * filesystem state is the source of truth; a goal is the durable projection.
+   *
+   * ⚠ PHASE 0 — AND IT ARMS NOTHING UNLESS THE RUN WAS STARTED. `create` returns an ARMED goal, and an
+   * armed goal is the harness driving autonomous rounds, so this is the one place where "project the
+   * state" can quietly equal "start the run". The approval is therefore REQUIRED from the caller and
+   * has no default here: a caller that has not resolved the run's approval cannot arm a goal by
+   * forgetting to pass one, and `syncRunGoal` refuses every branch that would create one without it.
+   *
+   * Unapproved is the EXPECTED state for a scaffolded run, so the refusal comes back as a plain
+   * `{ ok: false }` carrying {@link RUN_START_NOT_APPROVED}: callers must treat that as normal work,
+   * never as a warning (see `armRunGoalIfApproved`, the one caller that arms).
+   */
+  projectRunToGoal(agent: AgentLike | null | undefined, runId: string, state: Parameters<typeof syncRunGoal>[3] = 'active', approved = false): SyncResult {
+    if (!agent) return { ok: false, reason: 'no agent' }
+    return syncRunGoal(this.goalsService, agent, runId, state, approved)
+  }
+
+  /**
+   * PHASE 0 — the approved-run arm step: read the run's approval from `root` and project the goal only
+   * if it is there. This is the phase-progress path (`syncRunGoal` reached on ordinary work), so the
+   * unapproved case is deliberately silent: `{ ok: false, reason: RUN_START_NOT_APPROVED }` with no
+   * goal, no write and no throw. Read on EVERY call rather than cached, because the approval can arrive
+   * mid-session and a cached "not yet" would leave an approved run unable to arm until a plugin reload.
+   */
+  armRunGoalIfApproved(agent: AgentLike | null | undefined, root: string, runId: string, state: Parameters<typeof syncRunGoal>[3] = 'active'): SyncResult {
+    if (!agent) return { ok: false, reason: 'no agent' }
+    const approval = this.readRunStartApproval(root, runId)
+    return syncRunGoal(this.goalsService, agent, runId, state, approval.approved)
+  }
+
+  /** T1: block the run's goal on a gate-block (durable + UI-visible). */
+  blockRunToGoal(agent: AgentLike | null | undefined, runId: string, reason: { code: string; message: string }): SyncResult {
+    if (!agent) return { ok: false, reason: 'no agent' }
+    return blockRunGoal(this.goalsService, agent, runId, reason)
+  }
+
+  /**
+   * T1: re-arm the run's goal on a reopen (blocked/paused -> active). Never starts an unstarted run —
+   * REOPEN IS NOT A BACK DOOR TO STARTING A RUN. `approved` is required for the same reason as in
+   * `projectRunToGoal`: the phase-0 gate cannot be defaulted open. An approved run's approval outlives
+   * a reopen because it is a durable line in the run's own Phase 0 artifact, not a held value.
+   */
+  resumeRunToGoal(agent: AgentLike | null | undefined, runId: string, approved = false): SyncResult {
+    if (!agent) return { ok: false, reason: 'no agent' }
+    return resumeRunGoal(this.goalsService, agent, runId, approved)
+  }
+
+  /**
+   * Workspace-scoped control-plane root (R1 binding invariant).
+   * Resolves the session agent's canonical cwd -> workspace path via the
+   * registry; NEVER scans list(). Returns null when unavailable (defer).
+   */
+  async resolveWorkspaceRoot(agent?: AgentLike | null): Promise<string | null> {
+    return resolveControlPlaneRoot(agent, this.workspaceRegistry)
+  }
+
+  /**
+   * Run-scoped closeout receipt scaffold (R2), rooted under the given
+   * workspace root. Refuses runIds outside the root (never crosses workspaces).
+   */
+  async closeoutRun(root: string, runId: string, phase: string, agent?: AgentLike | null) {
+    const runDir = join(root, '.recursive', 'run', runId)
+    const runRoot = join(root, '.recursive', 'run')
+    // workspace-scoping guard: the run must be under this root
+    if (!runDir.startsWith(runRoot) || !existsSync(runDir)) {
+      return { error: 'Run not found in current workspace: ' + runId }
+    }
+    // Declared OUTSIDE the try so the failure path can report it too: a refused closeout still tells the
+    // caller whether its children were released.
+    let drain: { children: number; drained: boolean; reason?: string } | null = null
+    try {
+      // T30 — THE RUN-CLOSE TRIGGER, at the RE-RUN of closeout phase 08 and nowhere else.
+      //
+      // ⚠ DETECTED FROM THE RECEIPT THAT ALREADY EXISTS, not from a counter kept beside it: if phase 08
+      // has a receipt BEFORE this closeout runs, then it has been closed out before and this is the
+      // re-run the parent asks for. A first lock would otherwise train the run on itself.
+      //
+      // ⚠ THE SEAMS ARE THE REAL FILESYSTEM HERE — this IS the production call site, so the write and
+      // read seams that the tests inject are bound to the actual run root, and the registry read goes
+      // to `memory/MEMORY.md` under the same root.
+      const isPhase8 = phase.startsWith('08') || phase === '08-memory-impact.md'
+      const rerun = isPhase8 && existsSync(join(runDir, 'locks', '08-memory-impact.receipt.json'))
+      // ⚠ FU-3 — THE DRAIN IS COMPUTED **BEFORE** THE STUB WRITE, and the first version had it after:
+      // `closeoutPhase` now THROWS when the artifact is already LOCKED (the FU-8 guard), so a drain placed
+      // after that call never ran on exactly the runs that reach closeout twice — the ones that HAVE
+      // children to release. Draining is a run-close action and does not depend on scaffolding a stub.
+      const children = isPhase8 ? runChildIds(runDir) : []
+      drain = isPhase8
+        ? this.subagentsSeam === null
+          ? { children: children.length, drained: false, reason: 'no subagents runtime is mounted, so the children could not be drained' }
+          : await drainContinuableChildren(this.subagentsSeam, agent as never, children)
+            .then(() => ({ children: children.length, drained: true }))
+            .catch((err: unknown) => ({ children: children.length, drained: false, reason: err instanceof Error ? err.message : String(err) }))
+        : null
+      // ⚠ FU-12 — THE CLOSEOUT NO LONGER WRITES TO THE PHASE DOCUMENT.
+      // It READS the artifact, reports what the standard requires and what is missing, and records that
+      // examination as a receipt of its own under locks/<stem>.closeout.receipt.json — never over the doc.
+      const result = closeoutReport(runDir, phase)
+      // P3b: settle this run's injections against its own outcome. Only phases that LOCKED are evidence, and
+      // a run settles once, at closeout.
+      settleInjections(root, runDir, PHASE_SEQUENCE.filter((file) => getLockStatus(join(runDir, file)) === 'LOCKED'))
+      writeCloseoutReceipt(runDir, phase)
+      const training = isPhase8
+        ? runPhase8Trigger(root, runId, {
+            rerun,
+            // The extractor is resolved but NOT spawned here: this plugin never embeds one, and an
+            // unset command must surface as exit 2 rather than as a silent success.
+            extractorAvailable: resolveExtractor(process.env) !== null,
+            // FU-5: the PRODUCTION runner — spawn the command with `stdio: 'ignore'` and read the file it
+            // was asked to write. `stdio: 'ignore'` is deliberate: this sandbox denies a child the piped
+            // stdio a capture needs, and the response file is the parent's own interface anyway.
+            runner: spawnExtractorRunner({ cwd: root, responseFile: join(runDir, 'training-response.json') }),
+            write: (relativePath, content) => {
+              // T40 - WRITER/READER AGREEMENT. The shards this trigger writes are memory-plane docs, so they
+              // belong under .recursive/memory/ where the plane lint, the registry and the phase-8 artifact all
+              // look - the seam previously joined them onto the workspace root, landing them OUTSIDE the plane.
+              const target = join(root, '.recursive', relativePath)
+              mkdirSync(dirname(target), { recursive: true })
+              writeFileSync(target, content, 'utf8')
+              return relativePath
+            },
+            readText: (relativePath) => {
+              try {
+                return readFileSync(join(root, '.recursive', relativePath), 'utf8')
+              } catch {
+                return null
+              }
+            },
+          })
+        : null
+      // ⚠ THE SECOND drain ASSIGNMENT WAS REMOVED (FU-12): it re-drained on the success path and
+      // overwrote the value the throw path depends on. The assignment above is the one that matters.
+
+      // ⚠ THE DRAIN HAPPENS BEFORE THE STUB WRITE, and the first version got this wrong: the FU-8 guard
+      // THROWS when 08 is already LOCKED, so a drain placed after it never ran on exactly the runs that
+      // reach closeout twice — leaking every child of a completed run. Draining is a RUN-CLOSE action and
+      // does not depend on scaffolding a stub, so it happens first and is reported on BOTH paths.
+      return { closeoutPhase: phase, runId, ...result, ...(training === null ? {} : { training }), ...(drain === null ? {} : { drain }) }
+    } catch (err) {
+      // The drain result is carried into the failure path too: a refused closeout still tells the caller
+      // whether its children were released.
+      return { error: (err as Error).message, ...(typeof drain !== 'undefined' && drain !== null ? { drain } : {}) }
+    }
+  }
+
+  /**
+   * Run-scoped scratchpad access (R5), rooted under the given workspace root.
+   */
+  scratchRun(root: string, runId: string, action: string, target: ScratchTarget, content?: string) {
+    const runDir = join(root, '.recursive', 'run', runId)
+    const runRoot = join(root, '.recursive', 'run')
+    if (!runDir.startsWith(runRoot) || !existsSync(runDir)) {
+      return { error: 'Run not found in current workspace: ' + runId }
+    }
+    try {
+      if (action === 'read') {
+        return { runId, target, action, content: readScratch(runDir, target), path: join(runDir, 'scratch', 'scratch.' + target) }
+      }
+      if (action === 'write') {
+        const path = writeScratch(runDir, target, content ?? '')
+        return { runId, target, action, path }
+      }
+      if (action === 'append') {
+        const path = appendScratch(runDir, target, content ?? '')
+        return { runId, target, action, path }
+      }
+      return { error: 'Unsupported scratch action: ' + action + ' (expected read|write|append)' }
+    } catch (err) {
+      return { error: (err as Error).message }
+    }
+  }
+
+  /**
+   * Phase B (native delegation): build a review bundle (R1) + file-backed
+   * handoff docs (R2), resolve the role via the router policy (R3), and call
+   * ctx.subagents with the full request (R4). Workspace-scoped: every path
+   * resolves under the session's control-plane root.
+   *
+   * DELEGATION IS ALWAYS CONTINUABLE (T35). The default mode is `continuable`:
+   * an explicit `mode: 'one-shot'` is the ONLY way to give up the repair path,
+   * and that path only exists for a caller that genuinely discards the result.
+   *
+   * WHY THIS IS THE DEFAULT. A one-shot child is NOT resumable — the harness
+   * rejects a resume with "subagent cannot be resumed" — so choosing one-shot
+   * forfeits the ability to send a failed review back to the agent that did the
+   * work. A continuable child has ONE durable Session across activations, so a
+   * REVISE reaches the SAME child with its working context intact instead of
+   * spawning a fresh one that must re-read the whole handoff to rediscover what
+   * it already knew. Since verification that cannot be followed by repair is
+   * just a complaint, the repair path is the default rather than an option.
+   *
+   * `mode: 'continuable'` (T4) runs the audit→repair→re-audit loop on ONE
+   * durable continuable child (startContinuable → followup with the repair
+   * instruction → settle) and drains the child on closeout. It requires an
+   * `awaitRoundResult` observer (the parent-side settlement seam) AND the exact
+   * live `parent` Agent (continuable followup is object-identity authority);
+   * when either is absent it falls back to one-shot `delegate()` with a flag —
+   * never silently. One-shot `start()` is never called on the continuable path.
+   */
+  async delegateReview(input: {
+    root: string
+    runId: string
+    phase: string
+    role: string
+    delegationId: string
+    childId: string
+    artifactPath: string
+    upstreamArtifacts: string[]
+    auditQuestions: string[]
+    requiredOutput: string
+    codeRefs?: string[]
+    changedFiles?: string[]
+    diffBasis?: ReviewBundleInput['diffBasis']
+    policyPath?: string
+    providers?: Record<string, SubagentProviderLike>
+    subagents?: SubagentsRuntimeLike
+    maxDepth?: number
+    toolFilter?: unknown
+    /**
+     * ⚠ FU-17 — THE BRIEF SLICE, WHEN THE CALLER OWNS IT.
+     *
+     * A review's slice is written here because a reviewer's briefing is review-shaped by definition. A WORK
+     * delegation needs the opposite kind of briefing — what to produce and the standard it will be linted
+     * against — and that is computed by `buildWorkSlice` from the phase rules. This seam lets a work caller pass
+     * it in without this method growing a second, drifting copy of the phase standard.
+     *
+     * ADDITIVE BY CONSTRUCTION: absent, the review slice below is built exactly as it always was, which is what
+     * keeps the review path's behaviour provable rather than merely claimed.
+     */
+    slice?: string
+    /**
+     * ⚠ FU-17 — whether this delegation is WORK or a REVIEW. It changes two things and nothing else: the slice
+     * (when `slice` is passed) and the `Purpose` line of the action record, so a reader of the run can tell a
+     * child that produced something from a child that judged something.
+     */
+    kind?: 'review' | 'work'
+    /**
+     * T35: which child lifecycle to use. DEFAULT `continuable` — a one-shot
+     * child cannot be resumed, so one-shot forfeits the repair path and must be
+     * requested explicitly by a caller that will discard the result.
+     */
+    /**
+     * ⚠ FU-18 — IS THIS ROUND A CONTINUATION OF AN OPEN DELEGATION RATHER THAN A FRESH ONE?
+     *
+     * Set by a caller that is resuming the same child to deliver FEEDBACK. It is the difference between "run this
+     * operation again", which the T19 guard exists to refuse, and "carry on with the operation that is already
+     * open", which the guard must not refuse — see the guard below for why the obvious alternative is worse.
+     */
+    continuing?: boolean
+    /**
+     * ⚠ FU-19 — A PER-CALL CHOICE, which is what "change them on demand" means. Both win over every configured
+     * level, and both are optional: absent means "resolve the ladder", NOT "clear".
+     */
+    providerOverride?: string | null
+    modelOverride?: string | null
+    mode?: 'one-shot' | 'continuable'
+    awaitRoundResult?: (childId: ContinuableChildId, messageId: ContinuableMessageId) => Promise<SubagentResultLike | null>
+    /**
+     * T39: interrupt the LIVE child when this delegation's job is killed — the one thing T10's
+     * synchronous call sites cannot do, and the reason a delegation's kill can be genuinely
+     * pre-emptive. Optional: without it a kill still parks the round and cannot reach the
+     * child, which is stated rather than implied.
+     */
+    interrupt?: (childId: string, reason: string) => void
+    maxRounds?: number
+    /** T4: the exact live direct-parent Agent (object-identity authority). */
+    parent?: SubagentParentHandle
+  }) {
+    const policy = loadRouterPolicy(input.policyPath ?? routerPolicyPath(input.root), this._routerOverrides)
+    // ⚠ FU-9 — THE ROUTER GETS THE SAME SEAM FALLBACK THE DELEGATION ONE LINE BELOW ALREADY HAD, and not
+    // getting it is why a live review self-audited for five rounds of investigation. `resolveRole` tries
+    // `[role, 'spawn', 'fork', 'dsh-sdk']` against this map and returns the NATIVE tier for the first name it
+    // finds; handed `{}` it fell through to an external CLI the policy leaves null and then to the policy
+    // fallback, and its message named none of that. The router already preferred native — it was never given a
+    // name to prefer. `SubagentProviderLike` is only a descriptor (`{ name, capabilities? }`), so a provider is
+    // registered by ASKING the service for it; a service that cannot enumerate yields an empty map and the old
+    // behaviour, which is the correct degradation rather than a guess.
+    const providers = input.providers ?? this.providerMapFromSeam()
+    // T39: the seam the caller passed, else the one the COMPOSITION mounted. See the field's
+    // comment: without this the review tool's rounds silently self-audited on a host that had
+    // the service all along.
+    const subagents: SubagentsRuntimeLike | undefined = input.subagents ?? this.subagentsSeam ?? undefined
+    const decision = resolveRole(input.role, policy, providers)
+    const probe = capabilityProbe({ providers, role: input.role, policy })
+
+    // R1 bundle + R2 handoff/brief/prompt (file-backed context-in contract).
+    // T14 — PRIOR-RUN MEMORY, retrieved by relevance to THIS phase/artifact/role and written into
+    // the bundle. Two facts decided the shape: there is NO native memory service (measured), so the
+    // store is the plugin's own `.recursive/memory/` layer; and the prompt references the bundle by
+    // PATH, so the content must go INTO the bundle rather than beside the prompt.
+    //
+    // `memoryRefs` is filled as well as the content, and it is NOT a duplicate: it was a DEAD SLOT —
+    // rendered by the bundle and set by nobody — so the memory section a reviewer was meant to see
+    // never existed. Refs give traceability; the content is what a reviewer can actually cite.
+    const memoryEntries = retrieveMemory(
+      readMemoryEntries(
+        (path) => { try { return readFileSync(path, 'utf8') } catch { return null } },
+        (kind) => {
+          try {
+            return readdirSync(join(input.root, '.recursive', 'memory', kind))
+              .filter((name) => name.endsWith('.md'))
+              .map((name) => join(input.root, '.recursive', 'memory', kind, name))
+          } catch {
+            // An absent or unreadable memory directory is a missing advantage, not a failed review.
+            return []
+          }
+        },
+      ),
+      [input.phase, input.role, ...input.auditQuestions].join(' '),
+    )
+    const bundle = buildReviewBundle({
+      root: input.root,
+      runId: input.runId,
+      phase: input.phase,
+      role: input.role,
+      artifactPath: input.artifactPath,
+      upstreamArtifacts: input.upstreamArtifacts,
+      auditQuestions: input.auditQuestions,
+      requiredOutput: input.requiredOutput,
+      codeRefs: input.codeRefs,
+      changedFiles: input.changedFiles,
+      diffBasis: input.diffBasis,
+      ...(memoryEntries.length === 0 ? {} : {
+        memory: renderMemorySection(memoryEntries),
+        memoryRefs: [...new Set(memoryEntries.map((entry) => entry.source))],
+      }),
+    })
+    const handoffPath = createHandoff({
+      root: input.root,
+      runId: input.runId,
+      delegationId: input.delegationId,
+      role: input.role,
+      objective: input.requiredOutput,
+      runDocRefs: input.upstreamArtifacts,
+      codeRefs: input.codeRefs ?? [],
+      auditQuestions: input.auditQuestions,
+      requiredOutput: input.requiredOutput,
+      decisionBasis: decision.reason,
+      constraints: [
+        'Workspace-scoped: never read another workspace\'s .recursive/ tree.',
+        'Optionality: if the probe fails, fall back to self-audit — never weaken the audit.',
+        'Fail loud: capability mismatches reject; do not silently degrade.',
+      ],
+    })
+    const briefPath = createChildBrief({
+      root: input.root,
+      runId: input.runId,
+      delegationId: input.delegationId,
+      childId: input.childId,
+      // ⚠ FU-17 — `input.slice` wins when a work caller supplies one; otherwise this is byte-for-byte the review
+      // slice it has always been. A work brief cannot be built here without a second copy of the phase standard.
+      slice: input.slice ?? 'Perform the delegated ' + input.role + ' for run ' + input.runId + ' (' + input.phase + ') and write your submission to reply.md.',
+    })
+    const prompt = buildDelegationPrompt({
+      root: input.root,
+      runId: input.runId,
+      delegationId: input.delegationId,
+      childId: input.childId,
+      handoffPath,
+      briefPath,
+    })
+
+    // R4: plugin-driven delegation with the full request shape. `parent` is the
+    // exact live direct-parent Agent (object-identity authority in the live
+    // subagent service); absent it, the live start() rejects the request.
+    // T28: the depth budget replaces the hardcoded `?? 2`. The parent's own depth is
+    // read structurally (the plugin's seam style) and SUBTRACTED, so the configured
+    // ceiling bounds the whole recursion rather than being re-granted at every level
+    // — a "depth 2" budget that resets per level bounds nothing.
+    // T9: notes about routing decisions that could NOT be applied, so a caller is told rather
+    // than left to infer it from a model that silently did not take effect.
+    const routingNotes: string[] = []
+    const request: SubagentStartRequestLike = {
+      prompt: [{ type: 'text', text: prompt }],
+      label: input.delegationId + '/' + input.childId,
+      outputSchema: reviewOutputSchema(),
+      toolFilter: input.toolFilter ?? defaultReviewToolFilter(),
+      maxDepth: remainingDepthFor(this.enforcementConfig.budgets, parentDepthOf(input.parent), input.maxDepth),
+    }
+    if (input.parent !== undefined) request.parent = input.parent
+
+    // ⚠ FU-19 — THE PROVIDER/MODEL LADDER, APPLIED WHERE THE PROVIDER SAYS IT CAN BE.
+    //
+    // The ladder (per-call → phase → role → general default) is resolved by `resolveSubagentTarget`, which also
+    // reports WHICH LEVEL chose each value — so "why did this child run on that model" is answerable from the
+    // decision rather than by reading this code. `modelForRole` was the single-level version of this and is gone.
+    //
+    // ⚠ THE CAPABILITY GATE STAYS AUTHORITATIVE, unchanged: the harness REJECTS a start that sends `agentOptions`
+    // to a provider without the `agentOptions` capability, so gating on the model alone would BREAK delegations on
+    // providers that do not accept overrides — a routing feature that takes down the delegation it was meant to
+    // improve. A choice that cannot be honoured is REPORTED, never silently dropped.
+    const target = resolveSubagentTarget({
+      role: input.role,
+      phase: input.phase,
+      policy,
+      ...(input.providerOverride === undefined && input.modelOverride === undefined
+        ? {}
+        : { override: { provider: input.providerOverride ?? null, model: input.modelOverride ?? null } }),
+      ladderProvider: decision.provider ?? null,
+    })
+    if (target.provider !== null && target.provider !== decision.provider) {
+      // The user named a provider. The router still says WHICH TIER it resolved, but the name used to create the
+      // child is the user's — and the note states both rather than leaving two answers in the record.
+      routingNotes.push(
+        'provider ' + target.provider + ' chosen from ' + target.chosen.provider
+        + ' (the router tier resolved as ' + decision.tier + ')',
+      )
+    }
+    if (target.model !== null) {
+      const chosenProvider = target.provider ?? decision.provider ?? ''
+      const capable = providers[chosenProvider]?.capabilities?.agentOptions === true
+      // ⚠ FU-19 — THE CHOICE IS CHECKED AGAINST WHAT DSH ACTUALLY HAS, and the three-state verdict decides what
+      // happens next. `missing` means the inventory ANSWERED and does not have this model: it is NOT applied, and
+      // crucially NO OTHER MODEL IS SUBSTITUTED — the child inherits the session default and the note says so.
+      // `unverified` (no inventory to ask) still applies the model, because refusing on the strength of a service
+      // that merely was not mounted would refuse something the user asked for on no evidence.
+      const check = checkModelChoice(await describeInventory(this.llmInventory), target.model)
+      if (check.verdict === 'missing') {
+        routingNotes.push(
+          'model ' + target.model + ' was chosen (from ' + target.chosen.model + '), but ' + check.reason
+          + ' — it was NOT applied and no other model was substituted, so the child inherits the session default',
+        )
+      } else if (!capable) {
+        routingNotes.push(
+          'model ' + target.model + ' was chosen (from ' + target.chosen.model + '), but provider '
+          + (chosenProvider || '(none)') + ' does not declare the agentOptions capability, so the model was NOT applied',
+        )
+      } else {
+        request.agentOptions = { model: target.model }
+        routingNotes.push('model ' + target.model + ' applied (from ' + target.chosen.model + '); inventory says: ' + check.reason)
+      }
+    }
+
+    // T19 — DETERMINISTIC OPERATION IDENTITY for the delegation itself. The id
+    // covers the inputs PLUS the artifact's BODY, and the body is what keeps a
+    // re-review of a REPAIRED artifact a genuinely different operation rather than a
+    // recognised repeat. `childId` is deliberately NOT part of it: a fresh round
+    // allocates one at random, so including it would make the id meaningless.
+    //
+    // The body — not the `LockHash` — for the reason T37 found the hard way: a lock
+    // hash covers the wall-clock `LockedAt`, so it changes between two locks of
+    // byte-identical content and would make this identity fire only half the time.
+    const artifactBody = (() => {
+      try {
+        return lockHashFromContent(
+          readFileSync(input.artifactPath, 'utf8').replace(/^[ \t]*Status:.*$/m, '').replace(/^[ \t]*LockedAt:.*\n?/m, ''),
+        )
+      } catch {
+        return 'absent'
+      }
+    })()
+    const operation = operationId({
+      act: 'delegate-review',
+      input: {
+        runId: input.runId,
+        phase: input.phase,
+        role: input.role,
+        delegationId: input.delegationId,
+        body: artifactBody,
+      },
+    })
+
+    /**
+     * T39 — the PRODUCTION provider of the interrupt seam.
+     *
+     * The delegation's job kill must reach the LIVE child, and the child is interrupted
+     * through the SAME `subagents.interrupt` seam the continuable lifecycle already uses —
+     * never a second stop path, so a board kill and a lifecycle stop cannot drift apart. The
+     * authority is `{ kind: 'ancestor', agent: parent }`: the parent Agent is the object-
+     * identity authority the seam expects, exactly as `followup` uses it.
+     *
+     * An explicit `input.interrupt` still WINS, so a caller with a better authority (a user-
+     * initiated stop, say) can supply one. With no seam and no parent there is nothing to
+     * interrupt, and this quietly does nothing rather than throwing: the kill already parked
+     * the round, and a kill that cannot reach a child must not become an error in its place.
+     */
+    const interruptChild = input.interrupt ?? ((childId: string, reason: string) => {
+      const seam = subagents
+      if (seam?.interrupt === undefined || input.parent === undefined) return
+      try {
+        seam.interrupt(childId as ContinuableChildId, { kind: 'ancestor', agent: input.parent })
+      } catch {
+        // Best-effort, like the call site that uses it.
+      }
+    })
+
+    let result: SubagentResultLike | null = null
+    let error: string | null = null
+    let continuable: ContinuableDelegationLike | null = null
+    // T36: a parked round is NOT an error — it means the child has not settled yet.
+    // Kept apart from `error` so a turn-shaped caller can resume instead of treating
+    // an ordinary wait as a failure of the delegation.
+    let parked = false
+    let parkedReason: string | null = null
+    // The run directory the operation index lives under. Computed once, and the
+    // index is skipped entirely when there is no root: `join('', …)` would otherwise
+    // resolve a RELATIVE path and could read or write an unrelated directory.
+    const operationsDir = input.root ? join(input.root, '.recursive', 'run', input.runId) : ''
+
+    // T19 — a RECOGNISED repeat is not re-executed. Only an operation that already
+    // COMPLETED and was ACCEPTED blocks a retry: a failed or refused attempt must
+    // stay retryable, and a repaired artifact is a different operation entirely
+    // because its body is part of the id. Without this the same review could spawn a
+    // second reviewer for an artifact that has not changed.
+    const prior = operationsDir === '' ? null : findOperation(operationsDir, operation)
+    // ⚠ FU-18 — A CONTINUATION IS NOT A REPEAT, and the distinction has to live HERE rather than in the operation
+    // id. The tempting fix is to fold the round into the id so a feedback round becomes a different operation,
+    // and it is the wrong one: T28's children budget below counts DISTINCT OPERATIONS and its own comment says a
+    // resumed turn "re-enters here with the same id and must not be counted as another child". Making a
+    // continuation a new identity would fix this refusal and silently miscount the budget instead.
+    //
+    // The collision it resolves: the T19 guard refuses an operation already accepted against an UNCHANGED
+    // artifact, which is right in general — re-reviewing an artifact nothing has touched since it passed wastes a
+    // child. But when the main agent sends FEEDBACK, the artifact has not changed YET: the child has not repaired
+    // it. So the guard refused exactly the call that starts the repair. A continuation is the operation still
+    // running, so it is exempt; a genuinely fresh delegation against an unchanged artifact is still refused.
+    if (prior?.outcome === 'accepted' && input.continuing !== true) {
+      throw new Error(
+        'review of ' + input.phase + ' is a recognised repeat of an operation already accepted (operation ' +
+        operation + '); the artifact has not changed since it passed',
+      )
+    }
+
+    // T28 — THE CHILDREN BUDGET, counted FROM the index rather than tracked beside it,
+    // so the bound cannot drift from the operations it bounds. Distinct operations,
+    // not records: a resumed turn re-enters here with the same id and must not be
+    // counted as another child.
+    if (operationsDir !== '') {
+      const started = countOperations(operationsDir, 'delegate-review', input.phase)
+      if (started >= this.enforcementConfig.budgets.maxChildrenPerPhase) {
+        throw new Error(
+          'children budget reached: phase ' + input.phase + ' has already started ' + started +
+          ' delegation(s), and the configured cap is ' + this.enforcementConfig.budgets.maxChildrenPerPhase,
+        )
+      }
+    }
+
+    if (decision.tier === 'native' || decision.tier === 'external-cli') {
+      if (!subagents) {
+        error = 'no ctx.subagents runtime available (self-audit fallback)'
+      } else if (input.mode !== 'one-shot') {
+        // T35: continuable BY DEFAULT — only an explicit 'one-shot' opts out of
+        // the repair path, because a one-shot child cannot be resumed.
+        continuable = await delegateContinuable({
+          subagents,
+          provider: (target.provider ?? decision.provider ?? '') as string,
+          label: input.delegationId + '/' + input.childId,
+          prompt,
+          childId: input.childId,
+          maxDepth: remainingDepthFor(this.enforcementConfig.budgets, parentDepthOf(input.parent), input.maxDepth),
+          toolFilter: input.toolFilter ?? defaultReviewToolFilter(),
+          maxRounds: input.maxRounds ?? 3,
+          // T9: the model the role resolved to, when the provider accepts overrides. It must be
+          // forwarded THROUGH the continuable delegation — that seam builds the start request
+          // itself, so setting it on `request` alone would never reach the provider.
+          ...(request.agentOptions === undefined ? {} : { agentOptions: request.agentOptions }),
+          // T39: the ROUND AWAIT is the hangable part of a delegation — the child may work for
+          // minutes — so it is what the board should be able to see as a running job.
+          //
+          // ⚠ SAFETY BY CONSTRUCTION, which is why this wrapper is safe to add at all: the
+          // seam's contract is `SubagentResultLike | null`, and `delegateContinuable` reads a
+          // null as PARKED. So every non-completed job outcome returns `null` — never a throw
+          // and never an invented result — which means a killed or failed round parks exactly
+          // as an unobserved round does. This wrapper therefore CANNOT convert a parked round
+          // into a settlement, and the property holds without a special case.
+          //
+          // ⚠ MEASURED, and it corrects T39's own plan: `delegateReview` has NO interrupt
+          // seam — its input carries none, and this module has no interrupt path (the audit
+          // loop has one only because IT receives the teams runtime). So the job's cancel
+          // cannot yet pre-empt the child; wiring that needs the seam added here first. The
+          // job still gives the board visibility, and the signal is honoured at the boundary.
+          awaitRoundResult: input.awaitRoundResult === undefined ? undefined : async (childId, messageId) => {
+            const awaited = await runTracked(this.jobs, {
+              kind: 'delegation',
+              label: 'delegation round ' + input.runId + ' ' + input.phase,
+              // ⚠ THE OWNER THE REGISTRY REQUIRES, taken from the EXACT LIVE PARENT AGENT this call already
+              // carries. `input.parent` is the handle `recursive_review`/`recursive_delegate` build from
+              // `exec.agent`, and `SubagentParentHandle.id` is documented as its session id, so no new
+              // plumbing is needed to answer the registry's `agents.get(spec.owner)` lookup.
+              //
+              // ⚠ AND THIS CALL SITE CANNOT ALWAYS ANSWER IT, which is stated rather than papered over:
+              // `parent` is OPTIONAL on this input (`runtime.ts` :731), and a caller that omits it — a
+              // workflow-engine or hand-built call — leaves the owner undefined, so the registry falls back
+              // to the pre-fix behaviour (global layer, refusal, degraded inline). Passing a plausible
+              // substitute would be worse: an id with no live agent throws from `resolveOwner` instead.
+              owner: agentOwner(input.parent),
+              run: async ({ report, signal }) => {
+                report('awaiting the review round')
+
+                // T39 (part 2) — THE PRE-EMPTIVE KILL. A job kill aborts the signal, and this
+                // listener turns that abort into an INTERRUPT of the LIVE CHILD, so the kill
+                // stops the WORK rather than merely stopping our wait for it. That is the
+                // difference between this call site and T10's synchronous ones, where no such
+                // thing is possible.
+                //
+                // The seam is OPTIONAL and the no-seam case stays honest: without a provider
+                // the kill still parks the round and never throws — it simply cannot reach the
+                // child, and nothing here pretends otherwise.
+                const onAbort = () => {
+                  try {
+                    interruptChild(input.childId, abortReason(signal))
+                  } catch {
+                    // Best-effort by design: an interrupt that throws must not replace the
+                    // kill's own outcome with an unrelated error.
+                  }
+                }
+                if (signal?.aborted === true) onAbort()
+                else signal?.addEventListener('abort', onAbort, { once: true })
+
+                try {
+                  // ⚠ FU-9 — THE `?.` IS THE FIX FOR THE WHOLE INVESTIGATION. `signal` is typed as an
+                  // `AbortSignal` but a caller can reach here with nothing, and `signal.aborted` on undefined
+                  // throws `Cannot read properties of undefined (reading 'aborted')` — which the delegation's
+                  // catch recorded as its reason, the driver misread as "no continuable repair path", and which
+                  // therefore meant THE CHILD NEVER STARTED. Every artifact this investigation chased — no child
+                  // session, no reply, no settlement, four brief-only child directories — was downstream of this
+                  // one unguarded property read. An absent signal means "nobody can cancel this", not "crash".
+                  if (signal?.aborted === true) throw new Error('the round was cancelled before it was awaited')
+                  return await input.awaitRoundResult!(childId, messageId)
+                } finally {
+                  signal?.removeEventListener('abort', onAbort)
+                }
+              },
+            })
+            if (awaited.status !== 'completed') return null
+            // T39: record the round where the run id is known — same pattern as the lint, and
+            // for the same reason (an event would carry the job, not the run).
+            recordJobRun(input.root, input.runId, {
+              kind: 'delegation',
+              label: 'delegation round ' + input.runId + ' ' + input.phase,
+              result: awaited,
+            })
+            return awaited.value ?? null
+          },
+          parent: input.parent,
+        })
+        if (continuable.parked === true) {
+          // T36: no settlement has landed for this round yet. The child is still
+          // working (or a repair was just sent), so the caller resumes on a later
+          // turn with the SAME child id. `accepted` stays false, and no `result` is
+          // fabricated — an unobserved round is never an approval.
+          parked = true
+          parkedReason = continuable.reason ?? null
+        } else if (continuable.fellBackToOneShot) {
+          // The seam has no continuable capability — keep the one-shot result.
+          result = continuable.rounds[0]?.result ?? null
+          if (!result) error = 'continuable fallback produced no result'
+        } else if (continuable.ok && continuable.rounds.length > 0) {
+          result = continuable.rounds[continuable.rounds.length - 1].result ?? null
+          if (!result) error = 'continuable child produced no final result'
+        } else {
+          // ⚠ A ROUND THAT SETTLED IS A RESULT, EVEN WHEN IT WAS NOT ACCEPTED — and this branch used to
+          // discard it. The condition above requires `continuable.ok`, so a child that REPORTED and was
+          // refused (`success: false`, or a non-completed stop reason) fell through to here: `result` stayed
+          // null, the action record said "NO SETTLEMENT arrived within the wait", and the child's own stop
+          // reason — the one fact that explains the refusal — was dropped on the floor. It is the same defect
+          // as the parked one, one branch over: an absence asserted where the code had evidence. Keeping the
+          // result is what lets the record say "the delegation returned without acceptance; stop reason error"
+          // instead of blaming a wait that ended perfectly well.
+          result = continuable.rounds[continuable.rounds.length - 1]?.result ?? null
+          if (result === null) error = continuable.reason ?? 'continuable delegation failed'
+        }
+      } else {
+        try {
+          result = await delegate({
+            subagents,
+            provider: (target.provider ?? decision.provider ?? '') as string,
+            request,
+          })
+        } catch (err) {
+          error = (err as Error).message
+        }
+      }
+    } else {
+      error = 'delegation resolved to ' + decision.tier + ' (' + decision.reason + ')'
+    }
+
+    const rawEvaluation = result ? evaluateDelegationResult(result) : { accepted: false, reason: error ?? 'no result' }
+
+    // T8 — THE WIRING BUG THE ITEM'S RESCOPE NAMED. `validateReferences` existed, was
+    // exported, was even reachable through this runtime — and was called by NOTHING on the
+    // delegate path. The module header had always claimed the opposite ("validates the
+    // child's references before writing an action record"), so a reviewer could cite files
+    // that do not exist, or paths that escape the root, and the review was recorded as a
+    // PASS. A claim nobody checks is worse than no claim, because it reads as evidence.
+    //
+    // Placed BEFORE the operation record and the action record, which is what makes it
+    // matter: a review with unverifiable references is never indexed as `accepted`, so the
+    // T19 repeat guard treats it as retryable instead of freezing a bad review in place.
+    //
+    // A delegation that claims NOTHING is not checked — refusing an empty list would be a
+    // policy change (is a reference-free review invalid?) rather than a wiring fix, and it
+    // is recorded here as a deliberate boundary rather than an oversight.
+    const claims = result ? referencesFromResult(result) : []
+    const referenceCheck = claims.length === 0 ? null : validateReferences(input.root, claims)
+    const evaluation = referenceCheck === null || referenceCheck.ok
+      ? rawEvaluation
+      : { accepted: false, reason: 'review references failed: ' + referenceCheck.failures.join('; ') }
+
+    // T19 — persist the attempt so a RESTART can match it. Only an accepted review is
+    // recorded as `accepted`, which is what makes the recognition above block a
+    // genuine repeat while leaving every failure path retryable. Best-effort: a
+    // failed index write must never change the outcome of a review that already ran.
+    if (operationsDir !== '') {
+      recordOperation(operationsDir, {
+        id: operation,
+        act: 'delegate-review',
+        at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
+        // ⚠ A PARK IS NOT A REFUSAL, and `unaccepted` said it was. This line used to be
+        // `accepted ? 'accepted' : 'unaccepted'`, so a round that had merely not settled yet was indexed
+        // exactly like a delegation that was evaluated and refused — while the round it really was (still in
+        // flight, resume the same child) was nowhere in the run's own operation log. The defect the action
+        // record had, the log had too. The new value is honest on both readings that matter: it is not
+        // `accepted`, so every retry gate still treats the operation as unfinished and retryable — which is
+        // what a parked round is — and it no longer claims the delegation was judged and rejected.
+        outcome: parked ? 'parked' : (evaluation.accepted ? 'accepted' : 'unaccepted'),
+        phase: input.phase,
+      })
+    }
+
+    // R6: record the attempt as an action record (accepted only if evaluation passes).
+    const actionRecordPath = writeActionRecord({
+      root: input.root,
+      runId: input.runId,
+      subagentId: input.childId,
+      phase: input.phase,
+      // ⚠ FU-17 — the kind is stated in the record. `Status` says accepted, failed or parked; nothing said whether
+      // the child PRODUCED the phase's work or JUDGED it, and a reader of a run could not tell the two apart.
+      purpose: input.role + (input.kind === 'work' ? ' (work)' : '') + ' for run ' + input.runId,
+      executionMode: decision.tier + (input.mode !== 'one-shot' ? ' (continuable)' : ''),
+      artifactPath: input.artifactPath,
+      upstreamArtifacts: input.upstreamArtifacts,
+      reviewBundle: bundle.repoRelativePath,
+      diffBasis: input.diffBasis?.normalizedDiffCommand,
+      codeRefs: input.codeRefs,
+      auditQuestions: input.auditQuestions,
+      findings: evaluation.accepted && result?.structured ? [(result.structured as { verdict?: string })?.verdict ?? 'accepted'] : undefined,
+      success: evaluation.accepted,
+      stopReason: result?.stopReason,
+      // ⚠ A PARKED ROUND IS RECORDED AS PARKED — the whole defect in one field. `success: evaluation.accepted`
+      // is false for a park (correct: nothing was accepted), and `writeActionRecord` reads this flag to state
+      // the third state instead of collapsing it into `failed`.
+      ...(parked ? { parked: true } : {}),
+      // ⚠ FU-9 — AND SAY WHICH KIND OF FAILURE, because the record previously could not. `result == null` means
+      // the provider never produced anything at all (never started, or returned nothing) — which is what the
+      // live record's `Stop Reason: n/a` was quietly telling me — while a present result that failed to be
+      // accepted means a child DID run and its work was refused. Different problems, identical artifacts.
+      //
+      // ⚠ AND `parked` IS BRANCHED FIRST. A parked round produced NO result at all — that IS what parking
+      // means — so without this branch first it fell into the `result == null` text below: "the continuable
+      // start was made and NO SETTLEMENT arrived within the wait (the child never reported, or never ran)".
+      // That is the exact false conclusion this fix exists for, and it was reached whatever the record's
+      // Status said. Order is therefore load-bearing here.
+      failure: evaluation.accepted
+        ? undefined
+        : parked
+          // ⚠ WHAT IS KNOWN, AND ONLY WHAT IS KNOWN, WITH THE ID THE READER NEEDS TO ACT.
+          //
+          // The text this replaces said "the child never reported, or never ran" — a CONCLUSION drawn from an
+          // ABSENCE, and it was false: a live child went on to complete three review rounds and reply eighteen
+          // minutes later, while the main agent read `Status: failed`, concluded the child was dead, and
+          // obtained its review by other means. So the parked message asserts nothing about the child's state
+          // beyond "no settlement had landed when the wait ended", keeps "may still be working" as the
+          // possibility it is, and NAMES the childId plus the exact next step, because advice to resume is
+          // unactionable without the id. The identity diagnostics stay, because they are what makes a
+          // misconfigured provider readable — but they are diagnostics, not the reason.
+          ? 'no settlement had landed when the wait ended, so this round is PARKED, not failed: nothing was'
+            + ' accepted and nothing was refused, and the child may still be working. The next step is to RESUME'
+            + ' this round, not to re-dispatch it or replace the child: call `recursive_review` again on a later'
+            + ' turn with childId ' + String(continuable?.childId ?? input.childId) + ' (the child the round was'
+            + ' started for, which stays resumable). Diagnostics: tier ' + decision.tier
+            + ', provider ' + (decision.provider ?? 'none chosen')
+            + ', names on offer [' + (this.lastProviderNames.join(', ') || 'none') + ']'
+            // ⚠ FU-9 — THE PARENT IDENTITY, because the host refuses a prompt when it cannot resolve the
+            // parent session as a live Agent (`subagent/parent-unavailable`, index.ts L429-436), and the tool
+            // builds this handle with a CAST (`exec.agent as unknown as SubagentParentHandle`). A cast is not
+            // a contract: if the id here is not the one the host looks up, the refusal is real and the
+            // classifier's crash has been hiding it. Printing it here costs nothing and settles the question.
+            + '; parent id ' + ((input.parent as { id?: string } | undefined)?.id ?? 'none')
+            + ', parent session keys [' + (input.parent === undefined ? 'no parent' : Object.keys(input.parent as object).join(', ')) + ']'
+          : result == null
+            // ⚠ THE TWO STATES ARE NOT THE SAME AND THE MESSAGE USED TO CONFLATE THEM. The one-shot path cannot
+            // resolve to nothing — the host's `start` returns a run or throws (assertCapabilities, expectProvider)
+            // — so a null result on the CONTINUABLE path means the opposite of what I first wrote: the start WAS
+            // made and NO SETTLEMENT ARRIVED within the wait. That distinction cost me two rounds of looking at
+            // provider names, so the record now states which path a run took and what it was waiting for.
+            // (A park is handled above and never reaches this branch; this one is a continuable round that
+            // produced neither a result nor the park signal, which IS a failure to report.)
+            ? (input.mode !== 'one-shot'
+              ? 'the continuable start was made and NO SETTLEMENT arrived within the wait (the child never reported,'
+                + ' or never ran); tier ' + decision.tier + ', provider ' + (decision.provider ?? 'none chosen')
+                + ', names on offer [' + (this.lastProviderNames.join(', ') || 'none') + ']'
+                // ⚠ FU-9 — THE PARENT IDENTITY, because the host refuses a prompt when it cannot resolve the
+                // parent session as a live Agent (`subagent/parent-unavailable`, index.ts L429-436), and the tool
+                // builds this handle with a CAST (`exec.agent as unknown as SubagentParentHandle`). A cast is not
+                // a contract: if the id here is not the one the host looks up, the refusal is real and the
+                // classifier's crash has been hiding it. Printing it here costs nothing and settles the question.
+                + '; parent id ' + ((input.parent as { id?: string } | undefined)?.id ?? 'none')
+                + ', parent session keys [' + (input.parent === undefined ? 'no parent' : Object.keys(input.parent as object).join(', ')) + ']'
+              : 'no delegate result was produced by the one-shot path; tier ' + decision.tier
+                + ', provider ' + (decision.provider ?? 'none chosen'))
+            : 'the delegation returned without acceptance; stop reason ' + (result.stopReason ?? 'none reported')
+              + (result.success === false ? ' (the child itself reported success:false)' : ''),
+    })
+
+    // T35: report the mode that ACTUALLY ran, not the one that was asked for. A
+    // missing continuable capability is a real loss — the review can no longer be
+    // sent back to the child that did the work — so it is NAMED rather than
+    // hidden behind a generic success. `continuable-unavailable` is the honest
+    // label for that case: the delegation still happened, the repair path did not.
+    const delegationMode: 'continuable' | 'one-shot' | 'continuable-unavailable' | 'none'
+      = continuable !== null
+        ? (continuable.fellBackToOneShot ? 'continuable-unavailable' : 'continuable')
+        : result !== null ? 'one-shot' : 'none'
+
+    // T4: the durable child id is reported for the caller (a tool/closeout that
+    // holds the live parent Agent may drain it explicitly); the HOST owns the
+    // teardown drain (drainContinuableDescendants) at session close — this loop
+    // never forces a drain with a wrong authority credential (childId ≠ parent).
+    return {
+      decision,
+      probe,
+      bundle,
+      handoffPath,
+      briefPath,
+      replyPath: replyPath({ root: input.root, runId: input.runId, delegationId: input.delegationId, childId: input.childId }),
+      childScratchPath: childScratchPath({ root: input.root, runId: input.runId, childId: input.childId }),
+      prompt,
+      request,
+      result,
+      evaluation,
+      /** T9: routing decisions that could NOT be applied, so a caller is told rather than left to infer. */
+      routingNotes,
+      actionRecordPath,
+      error,
+      /** T35: which child lifecycle actually carried this delegation. */
+      delegationMode,
+      /** T19: the deterministic id of this review, persisted so a restart can match it. */
+      operationId: operation,
+      /**
+       * T36: true when the round has NOT settled yet, so the caller resumes with
+       * `continuable.childId` on a later turn. `parkedReason` carries the loop's own
+       * sentence ("the child is still working") without it being an `error`.
+       */
+      parked,
+      parkedReason,
+      continuable: continuable ? { rounds: continuable.rounds, childId: continuable.childId, fellBackToOneShot: continuable.fellBackToOneShot, parked: continuable.parked === true,
+        // ⚠ FU-9 — `ok` AND `reason` TRAVEL WITH IT. The adapter that builds the review driver's view read only
+        // `rounds`, `childId`, `fellBackToOneShot` and `parked`, so every failure branch's REASON — the whole
+        // point of the field — was discarded one layer above the message that needed it, and `ok: false` was
+        // replaced by a hardcoded `ok: true`. A driver cannot report which branch fired if the branch's own
+        // name never reaches it.
+        ok: continuable.ok, reason: continuable.reason } : null,
+    }
+  }
+
+  /** R6: validate a child's claimed references against actual files. */
+  validateReferences(root: string, references: Reference[]) {
+    return validateReferences(root, references)
+  }
+
+  /** R7: probe availability for a role and render the decision basis prose. */
+  probeDelegation(root: string, role: string, providers: Record<string, SubagentProviderLike> = {}) {
+    const policy = loadRouterPolicy(routerPolicyPath(root), this._routerOverrides)
+    const decision = resolveRole(role, policy, providers)
+    const probe = capabilityProbe({ providers, role, policy })
+    return {
+      decision,
+      probe,
+      basis: delegationDecisionBasis({ role, available: probe.available, provider: probe.provider, fallback: 'self-audit' }),
+    }
+  }
+
+  /**
+   * B3: per-call workspace root resolution. The control-plane root is the
+   * session's cwd (or registry-canonicalized), NEVER process.cwd() — the host
+   * checkout is not the run's workspace. Reads resolve under that root only.
+   */
+  async resolveRootFor(agent?: AgentLike | null): Promise<string | null> {
+    return resolveControlPlaneRoot(agent, this.workspaceRegistry, this.repoRoot)
+  }
+
+  /**
+   * SP2 R1 route adapter: resolve the control-plane root for the live route.
+   * sessionId PRIMARY — the host looks up the attached session header cwd and
+   * resolves the root from THAT; the client-passed cwd is a fallback hint only
+   * (hydration / headless callers). Two sessions in one workspace collapse to
+   * one root; a subdir cwd resolves up to the workspace root.
+   */
+  async resolveRootForRoute(sessionId: string | undefined, cwd: string, sessionsStore?: { get?: (id: string) => { header?: { cwd?: string } } | undefined } | null): Promise<string | null> {
+    // 1) Attached session header (authoritative when present).
+    if (sessionId && sessionsStore?.get) {
+      const attached = sessionsStore.get(sessionId)
+      const headerCwd = attached?.header?.cwd
+      if (headerCwd) {
+        const root = await resolveControlPlaneRoot({ session: { header: { cwd: headerCwd } } }, this.workspaceRegistry, this.repoRoot)
+        if (root) return root
+      }
+    }
+    // 2) Client cwd fallback (hydration / headless) — still registry-canonicalized.
+    if (cwd) {
+      const root = await resolveControlPlaneRoot({ session: { header: { cwd } } }, this.workspaceRegistry, this.repoRoot)
+      if (root) return root
+    }
+    return null
+  }
+
+  async status(runId?: string, agent?: AgentLike | null): Promise<RecursiveStatusWithGuardDecisions | null> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) return null
+    const resolved = resolveRunDir(root, runId)
+    if (!resolved) return null
+    // T15 (G): surface the rolling guard-decision evidence BESIDE the fold, spread
+    // over it — foldRun's own output shape is parity-asserted (status.parity) and
+    // must not change. Scoped to the resolved run so the field answers "what did
+    // the guard decide about THIS run", newest first.
+    const guardDecisions = readGuardDecisions(root, GUARD_DECISION_READ_LIMIT)
+      .filter((d) => d.runId === resolved.runId)
+      .slice(0, GUARD_DECISION_SURFACE_LIMIT)
+    // T18: the pending set rides beside the fold for the same reason — foldRun's
+    // shape is parity-asserted. Always present (empty when nothing is in flight)
+    // so a consumer needs no null dance, and DERIVED on every call rather than
+    // stored, so it cannot go stale.
+    //
+    // T32: the receipt-chain verdict rides here too. A chain that has been edited or
+    // spliced must be VISIBLE on the status a caller actually reads, not only inside
+    // a test — that was the whole finding: the mechanism was written and read by
+    // nothing. Read-only, so asking cannot change the answer.
+    return {
+      ...foldRun(resolved.runDir, resolved.runId),
+      guardDecisions,
+      pendingWork: pendingWork(resolved.runDir),
+      receiptChain: validateReceiptChain(resolved.runDir, resolved.runId),
+      // T22: the same identifier the prompt's stable prefix carries, so a reader can compare status
+      // against prompt without re-rendering the section.
+      contractDigest: contractDigest(this.enforcementConfig),
+    }
+  }
+
+  /**
+   * LIVE BUG 6 refined: structured phase rules for the CURRENT phase. Resolves
+   * the workspace root (same as status/lock), finds the latest run (or the
+   * given runId), advances via getNextLegalPhase, and returns the phase's lint
+   * rules + instructions. Returns null when no active phase exists. This is the
+   * canonical data source for the recursive_phase tool.
+   */
+  async phaseRules(runId?: string, agent?: AgentLike | null, files?: readonly string[]): Promise<(PhaseRules & { runId: string; phase: string; memory: string; memoryReason: string }) | null> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) return null
+    const resolved = resolveRunDir(root, runId)
+    if (!resolved) return null
+    const phase = getNextLegalPhase(resolved.runDir)
+    if (!phase) return null
+    // T29 — MEMORY AT RUN ENTRY, ON THIS CALL AND NOWHERE ELSE.
+    //
+    // ⚠ THE ONCE-GATE IS THIS FUNCTION, not a mechanism added beside it: `recursive_phase` calls it
+    // once per phase entry, so riding the injection on its EXISTING return is what keeps it
+    // once-per-run instead of once-per-turn. A second dedupe would be a second thing to get wrong.
+    //
+    // ⚠ AND NOTHING RELEVANT INJECTS NOTHING — `memory` is the empty string, with the reason saying
+    // why, rather than a section that fabricates relevance the plane does not have.
+    const requirements = (() => {
+      try {
+        return readFileSync(join(resolved.runDir, '00-requirements.md'), 'utf8')
+      } catch {
+        // A run with no requirements yet has a weaker query, not an error: the paths still count.
+        return ''
+      }
+    })()
+    // `phase` IS the artifact file name (`getNextLegalPhase` returns one of PHASE_SEQUENCE), so the gate
+    // lookup needs no mapping — and the artifact's own text is what says whether it is still owed.
+    const pending = pendingGateFor(phase, (() => {
+      try {
+        return readFileSync(join(resolved.runDir, phase), 'utf8')
+      } catch {
+        return null
+      }
+    })())
+    const selection = selectMemory(root, {
+      query: requirements.slice(0, 4000),
+      // FU-4: the run's OWN changed paths, computed when the caller supplies none — so T29's path
+      // weighting is fed by a real run rather than only by tests. `[]` from a non-git root is fine: the
+      // query still ranks, and a memory hint must never be why a phase call fails.
+      files: files ?? changedPaths(root),
+      // P2: the phase in play, so an entry declaring it applies here outranks general guidance.
+      // P3b: the counters, read ONCE here and handed to the ranking — the book is evidence about retrieval,
+      // and where it lives is the caller's business, not the ranker's.
+      feedback: readFeedback(root),
+      phase,
+    })
+    // P3b: record what this phase was shown, so the loop has evidence to settle at closeout.
+    recordInjection(resolved.runDir, selection.shards.map((shard) => ({
+      source: shard.entry.source,
+      title: shard.entry.title,
+      score: shard.score,
+    })), phase)
+    // ⚠ AND RECORD THAT THE READ HAPPENED, EVEN WHEN IT RETURNED NOTHING — the fact the phase-0 write gate
+    // (`memory-read` in `policy-globs.ts`) is keyed on. `recordInjection` above can only write a row when a
+    // shard was selected, so on an EMPTY plane it writes nothing at all and a gate reading it would refuse
+    // forever in a fresh workspace. The receipt is written on every phase entry, `injected: false` included:
+    // the requirement is that memory was READ before the run's requirements were authored, not that the
+    // plane had something to say. This is the ONE place a read becomes durable, because this function is the
+    // one place a phase entry reads memory (see the T29 note above).
+    recordMemoryRead(resolved.runDir, phase, {
+      injected: selection.injected,
+      shards: selection.shards.length,
+      reason: selection.reason,
+    })
+    return {
+      runId: resolved.runId,
+      phase,
+      ...phaseRulesFor(phase),
+      // FU-11 — THE GIT PRECONDITION, AT PHASE ENTRY, WHERE IT CAN STILL BE ACTED ON.
+      //
+      // MEASURED: in a non-git workspace the requirement surfaced only as a LOCK refusal, after the
+      // phase-0 docs had been authored — so the caller learned that the artifact it had just written
+      // could never be locked, at the end of the chain, from a sentence that named the git preconditions
+      // but not their consequence. `recursive_phase` is the entry call the workflow ALREADY makes before
+      // authoring (and the one the memory-read gate already requires for `00-requirements.md`), so it is
+      // where the capability statement belongs: no new call, no new refusal, nothing relaxed.
+      //
+      // READ FROM LIVE FACTS ON EVERY ENTRY (`gitFacts`, the same accessor `initRun` prefills the diff
+      // basis from), never cached: a caller who runs `git init` mid-run must see the notice disappear on
+      // the next phase entry rather than be told a stale impossibility. It is total — a non-git root
+      // returns nulls — so this cannot be why a phase call fails.
+      gitRequired: gitFacts(root).gitDir === null ? GIT_REQUIRED_NOTICE : null,
+      // ⚠ `'phase'` IS PASSED BECAUSE THIS IS NOT A REVIEW BUNDLE. The renderer's wording used to be the
+      // reviewer's (*"relevant to this REVIEW"*) and this payload inherited it, so the sentence named a
+      // reader this text never reaches. The context is the ONE thing that differs between the two callers
+      // (see `MemoryRenderContext`), so the renderer stays single.
+      memory: selection.injected ? renderMemorySection(selection.shards.map((shard) => shard.entry), 'phase') : '',
+      memoryReason: selection.reason,
+      // FU-7 — THE PHASE-ENTRY CALL POINTS. Phase 03 owes a `TDD Mode` decision and phase 05 a
+      // `QA Execution Mode` one; both are surfaced HERE, at the entry the tool already makes, so a
+      // caller does not have to know the workflow's gate vocabulary to be asked the right question.
+      // Omitted entirely once the artifact carries the marker (that IS the once-gate).
+      ...(pending === null ? {} : { ask: { gate: pending, ...buildAskQuestion(pending), artifact: GATE_DEFAULT_ARTIFACT[pending] } }),
+    }
+  }
+
+  /**
+   * Scaffold a run directory with FULL per-phase templates (no-op if exists).
+   * 00-requirements.md + 00-worktree.md are byte-identical to canonical
+   * recursive-init.py (incl. git-context prefill); later phases carry every
+   * required section (get_artifact_required_sections) + TODO + FAIL gates.
+   * Also scaffolds addenda/subagents/router-prompts/evidence dirs. Returns the
+   * run dir + created artifacts.
+   *
+   * When `opts.createWorktree` is true, a linked worktree is first created at
+   * `.worktrees/<runId>/` and the run is scaffolded INSIDE it (per the
+   * "all subsequent phases execute in worktree context" rule). The worktree
+   * branch defaults to `recursive/<runId>` and is cut from `opts.baseBranch`
+   * (default: current HEAD branch of the root checkout).
+   */
+  async initRun(runId: string, agent?: AgentLike | null, opts?: { createWorktree?: boolean; baseBranch?: string }): Promise<{ runDir: string; runId: string; created: string[]; existing: string[]; worktree?: CreateWorktreeResult }> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) throw new Error('cannot resolve workspace control-plane root for this session')
+    let scaffoldRoot = root
+    let worktree: CreateWorktreeResult | undefined
+    if (opts?.createWorktree) {
+      // T10: a linked-worktree create is the operation the item names as the "hung" one — git
+      // can take a long time on a large repo — and like the linter it CANNOT stop mid-flight,
+      // because `createLinkedWorktree` is synchronous. What the job buys is therefore the same
+      // and is stated plainly: the board SEES it running and the caller can stop WAITING.
+      //
+      // The failure path is unchanged: `createLinkedWorktree` reports `{ ok: false, error }`
+      // rather than throwing, so a refused create still throws exactly what it threw before.
+      const created = await runTracked(this.jobs, {
+        kind: 'worktree',
+        label: 'worktree ' + runId,
+        // ⚠ THE OWNER, from the calling agent this method was already given (`exec.agent`, threaded by
+        // `recursive_init`). Without it the registry checks only the GLOBAL controller layer, where the
+        // preset's realm-scoped `tool-jobs` controller does not appear, and `start` refuses.
+        owner: agentOwner(agent),
+        run: async ({ report, signal }) => {
+          report('creating ' + runId)
+          if (signal.aborted) throw new Error('worktree create cancelled before it started')
+          return createLinkedWorktree({ repoRoot: root, runId, baseBranch: opts.baseBranch })
+        },
+      })
+      if (created.status !== 'completed' || created.value === undefined) {
+        throw new Error(created.detail ?? created.error ?? 'worktree create did not complete')
+      }
+      worktree = created.value
+      if (!worktree.ok) throw new Error(worktree.error ?? 'worktree create failed')
+      scaffoldRoot = worktree.worktreeDir
+      // T39: recorded into the SCAFFOLD root, because a worktree run's layer lives INSIDE the
+      // worktree — recording it against the main checkout would file it where no run exists.
+      // A create that FAILED records nothing here: there is no run layer to record into, and
+      // the failure already reaches the caller as the thrown error above.
+      recordJobRun(scaffoldRoot, runId, { kind: 'worktree', label: 'worktree ' + runId, result: created })
+    }
+    const runDir = join(scaffoldRoot, '.recursive', 'run', runId)
+    mkdirSync(runDir, { recursive: true })
+    const created: string[] = []
+    const existing: string[] = []
+
+    // Scaffold dirs (canonical recursive-init sequence).
+    for (const dir of RUN_SCAFFOLD_DIRS) {
+      const p = join(runDir, dir)
+      if (existsSync(p)) { existing.push(dir + '/'); continue }
+      mkdirSync(p, { recursive: true })
+      created.push(dir + '/')
+    }
+
+    // Git context for the Phase 0 diff-basis prefill (canonical parity). When a
+    // worktree was created, the git context + Phase 0 record the WORKTREE.
+    const { context: gitContext, error: prefillError } = detectGitContext(scaffoldRoot)
+
+    // Phase 0 templates: byte-identical to canonical recursive-init.py.
+    const phase0: Array<[string, string]> = [
+      ['00-requirements.md', requirementsContent(runId, 'feature', '')],
+      ['00-worktree.md', worktreeContent(runId, scaffoldRoot, gitContext, prefillError)],
+    ]
+    for (const [file, content] of phase0) {
+      const path = join(runDir, file)
+      if (existsSync(path)) { existing.push(file); continue }
+      writeFileSync(path, content, 'utf8')
+      created.push(file)
+    }
+
+    // Later phases: full required-sections scaffold.
+    const laterPhases = [
+      '01-as-is.md',
+      '01.5-root-cause.md',
+      '02-to-be-plan.md',
+      '03-implementation-summary.md',
+      '03.5-code-review.md',
+      '04-test-summary.md',
+      '05-manual-qa.md',
+      '06-decisions-update.md',
+      '07-state-update.md',
+      '08-memory-impact.md',
+    ]
+    for (const file of laterPhases) {
+      const path = join(runDir, file)
+      if (existsSync(path)) { existing.push(file); continue }
+      writeFileSync(path, laterPhaseContent(runId, file), 'utf8')
+      created.push(file)
+    }
+
+    const result: { runDir: string; runId: string; created: string[]; existing: string[]; worktree?: CreateWorktreeResult; runStartApproval: { approved: boolean; artifact: string; reason: string; gate: string } } = { runDir, runId, created, existing, runStartApproval: { ...this.readRunStartApproval(scaffoldRoot, runId), gate: RUN_START_GATE_ID } }
+    if (worktree) result.worktree = worktree
+    // ⚠ PHASE 0 — SCAFFOLDING A RUN MUST NOT START IT. This used to arm a durable run goal right here,
+    // and arming is what makes the harness drive autonomous rounds: asking for a run spec was enough to
+    // start an unattended run. The rule is that phase 0 requires EXPLICIT approval to start a run and
+    // goal, so init now ONLY SCAFFOLDS and REPORTS what is owed. `result.runStartApproval` is that
+    // report, and it is the pointer the model needs: the run stays inert until `recursive_ask` answers
+    // the `run-start` gate (which re-reads the approval and arms the goal through `armRunGoalIfApproved`).
+    // The spec is not forbidden — the whole run directory was just written. What is withheld is the goal.
+    return result
+  }
+
+  /**
+   * PHASE 0 — THE APPROVAL ACT: record the human's `Start run` decision and arm the run's goal.
+   *
+   * ⚠ THE ONLY PATH THAT STARTS A RUN. It exists as one method rather than as "write a line, then
+   * project the goal" at the tool, because those two steps must not be separable: an approval recorded
+   * without the arm (or an arm without the record) is exactly the half-state that made this defect hard
+   * to see. `tests/run-start-approval.spec.ts` drives both halves through this one call.
+   *
+   * The approval line goes into the run's own Phase 0 artifact, so it is durable, citable, and survives
+   * the session — and so a reader of the run can answer "was this run started, and by what?" without the
+   * transcript. `answer` is validated against the gate's own labels before it reaches here.
+   */
+  approveRunStart(root: string, runId: string, agent?: AgentLike | null, answer: string = RUN_START_APPROVE): { ok: boolean; reason: string; path: string; replaced: boolean; goal: SyncResult } {
+    if (root.trim() === '' || runId.trim() === '') {
+      return { ok: false, reason: 'a run start needs a workspace root and a run id', path: '', replaced: false, goal: { ok: false, reason: 'no run to start' } }
+    }
+    const path = runStartArtifactPath(root, runId)
+    // The record is written through the same in-place marker write every other gate uses, so a changed
+    // mind REPLACES its line instead of leaving two answers to one question.
+    const written = this.recordAskAnswer(root, runId, RUN_START_ARTIFACT, '- ' + RUN_START_MARKER + ': ' + answer)
+    const approval = this.readRunStartApproval(root, runId)
+    if (!approval.approved) {
+      // A `Hold` (or anything else) is recorded as the decision it is and STARTS NOTHING. The goal is
+      // not merely paused: an unstarted run has no goal at all (see goals-projection.ts branch 3).
+      return { ok: false, reason: approval.reason, path: written.path, replaced: written.replaced, goal: { ok: false, reason: RUN_START_NOT_APPROVED } }
+    }
+    const goal = this.armRunGoalIfApproved(agent, root, runId, 'active')
+    return { ok: true, reason: '', path: written.path, replaced: written.replaced, goal }
+  }
+
+  /**
+   * Create a linked worktree for a run under the given workspace root. The
+   * worktree branch defaults to `recursive/<runId>` and is cut from the given
+   * base branch (default: the current HEAD branch of the root checkout).
+   * Refuses to create over an existing run directory. Workspace-scoped.
+   */
+  createRunWorktree(root: string, runId: string, baseBranch?: string): CreateWorktreeResult {
+    return createLinkedWorktree({ repoRoot: root, runId, baseBranch })
+  }
+
+  /**
+   * Promote a branch up the dev/stage/main chain (fast-forward). Workspace-scoped.
+   */
+  promoteRunBranch(root: string, fromBranch: string, toBranch: string): PromoteBranchResult {
+    return promoteBranch({ repoRoot: root, fromBranch, toBranch })
+  }
+
+  /**
+   * Worktree + branch status for a workspace root: the linked worktrees,
+   * which branch each is on, and the current checkout's base/upstream context.
+   */
+  worktreeStatus(root: string): Record<string, unknown> {
+    const facts = gitFacts(root)
+    const worktrees = listWorktrees(root)
+    return {
+      root,
+      isWorktree: facts.isWorktree,
+      branch: facts.branch,
+      upstreamBranch: facts.upstreamBranch,
+      worktrees,
+    }
+  }
+
+  /**
+   * Lock a DRAFT artifact (or reopen a LOCKED one). Validates prerequisites;
+   * writes Status/LockedAt/LockHash + receipt. Returns the lock result.
+   */
+  async lockArtifact(runId: string, artifact: string, reopen = false, agent?: AgentLike | null): Promise<LockArtifactResult> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) throw new Error('cannot resolve workspace control-plane root for this session')
+    const runDir = join(root, '.recursive', 'run', runId)
+    const artifactPath = join(runDir, artifact)
+    if (reopen) {
+      return this.reopenArtifact(root, runDir, runId, artifact, artifactPath, agent)
+    }
+    if (!existsSync(artifactPath)) throw new Error('Artifact not found: ' + artifact)
+    const status = getLockStatus(artifactPath)
+    if (status === 'LOCKED') throw new Error('Artifact already LOCKED: ' + artifact)
+    // B2: the pre-step gate reads transition intent from the session log; the
+    // durable commit below is what the live fs route folds. No phase-intent event.
+    const blockers = getPrerequisiteBlockers(runDir, artifact)
+    if (blockers.length > 0) {
+      // T1 (goals projection): a gate-block becomes a durable, UI-visible goal
+      // block rather than a one-line advisory. Best-effort before the throw.
+      const message = 'monotonic lock-order: ' + blockers.map(b => b.artifact + ' (' + b.status + ')').join(', ')
+      try { this.blockRunToGoal(agent, runId, { code: 'prerequisite-blockers', message }) } catch { /* best-effort */ }
+      throw new Error('Prerequisite blockers: ' + blockers.map(b => b.artifact + ' (' + b.status + ')').join(', '))
+    }
+    // T18 — QUIESCENCE. A lock is only sound at a point where nothing is in
+    // flight, so a run with an unresolved delegation refuses to lock and names
+    // what is blocking. Checked AFTER the prerequisite gate deliberately: the
+    // monotonic lock-order rule is the canonical one that the parity goldens and
+    // every existing test know, and a run that is both out of order AND has a
+    // delegation open still reports ordering first, exactly as before this item.
+    const inFlight = pendingWork(runDir)
+    if (inFlight.length > 0) {
+      throw new Error(toolError('PENDING_WORK', inFlight.map((p) => p.detail).join('; ')))
+    }
+    // T40 - THE PHASE-8 MEMORY GATE. Phase 8 exists to promote this run's durable memory, and until
+    // this gate the step was a TODO line the agent ticked for itself: a live workspace held three
+    // completed runs and a .recursive/memory/ tree still holding only bootstrap placeholders, with
+    // run 03's artifact declaring the step done against ANOTHER plugin's store. The requirement is
+    // now a fact about files: a path under the plane, declared by the artifact, whose own text
+    // carries THIS run's Source-Runs. Placed AFTER quiescence and BEFORE the lint gate: lint stays
+    // last (its documented invariant), lock order stays first, and a below-standard artifact is
+    // reported with the one thing it must still do. Mode-independent, like every other refusal in
+    // this chain - lockArtifact has no mode input and the lock chain has never been advisory-gated.
+    const memoryRefusal = phase8MemoryLockRefusal(root, runId, artifact)
+    if (memoryRefusal !== null) {
+      try { this.blockRunToGoal(agent, runId, { code: 'phase8-memory-missing', message: memoryRefusal }) } catch { /* best-effort, like the prerequisite gate */ }
+      throw new Error(memoryRefusal)
+    }
+    // README §4.1 — THE STANDARD GATE. `recursive_lock` promises that it "refuses
+    // if the artifact does not meet the standard", and until this gate existed it
+    // checked existence, re-lock, lock ORDER and quiescence and never consulted the
+    // linter, so a 14-FAIL artifact locked cleanly and its receipt certified work no
+    // check had accepted. The linter is the authority on the standard, so the same
+    // entry point the `recursive_lint` tool calls is consulted here.
+    //
+    // PLACED LAST among the refusals, immediately before the LOCKED-fields mutation:
+    // every cheaper refusal keeps its existing precedence, and in particular LOCK
+    // ORDER STAYS FIRST — a run that is both out of order AND below standard still
+    // reports ordering, exactly as it did before this gate. The already-LOCKED check
+    // and the `reopen` branch precede this point too, so nothing previously locked is
+    // disturbed and reopen does not suddenly demand a standard it never had.
+    //
+    // A plain `Error`, in the same style as the refusals above, rather than a new
+    // `toolError` code: no registry entry describes "below the phase standard", and
+    // inventing one would add a code `tests/errors.spec.ts` has to be taught, for a
+    // refusal whose remedy is the FAIL list it already carries.
+    //
+    // CONSERVATIVE WHEN THE LINT CANNOT RUN: a lint whose job was killed or failed
+    // returns `passed: false` with the reason in `errors`, so an artifact that could
+    // not be checked is refused rather than waved through — "not measured" is not
+    // "meets the standard".
+    const lint = await this.lintArtifact(runId, artifact, agent)
+    if (!lint.passed) {
+      // ⚠ FU-11 — WHEN THE BLOCKER IS THE ENVIRONMENT, SAY SO INSTEAD OF "FIX THE CAUSE AND RETRY".
+      //
+      // MEASURED, in a live diagnostic run in a NON-GIT workspace: two `recursive_lock` calls were
+      // refused here, naming the git preconditions correctly (`HEAD is detached; expected branch …`,
+      // `Unable to verify git diff basis: Unable to resolve baseline reference '<resolve-before-locking>':
+      // fatal: not a git repository`), and the caller then spent its repair on the ONE other line the
+      // plugin had emitted — the report-only transition advisory — because it read as a cause it could
+      // fix. This branch is the honest place to say that no artifact edit is the remedy: the diff basis
+      // and the lock hash are the tamper mechanism, both are git facts, and `lockArtifact` has no
+      // git-less mode. The refusal is UNCHANGED in kind and precedence — the extra sentence is appended
+      // to the same message, after the linter's own failures, so a caller still reads the verdict first.
+      //
+      // IT FIRES ON THE LINTER'S OWN WORDS, not on a second git probe: the run-level FAIL this appends to
+      // is emitted because git could not answer, so the detection cannot disagree with the refusal it
+      // explains. `.git` itself is never re-examined here.
+      const gitBlocker = lint.errors.some((error) => error.includes('not a git repository'))
+      throw new Error(
+        'Artifact ' + artifact + ' does not meet the phase standard, so it was not locked: ' + lint.errors.join('; ')
+        + (gitBlocker
+          // The appended clause ends WITHOUT a full stop on purpose: the caller renders this through
+          // `codeRuntimeRefusal`, whose sentence continues ("… can clear it. Next: fix the cause …"), and a
+          // terminal period here produced "… can clear it.. Next: …" in the live transcript.
+          ? ' - ENVIRONMENT BLOCKER, not an artifact defect: the workspace is not a git repository, and the diff'
+          + ' basis plus the lock hash are the tamper mechanism, so this phase cannot be locked until the run'
+          + ' executes in a git repository with at least one commit; no edit to ' + artifact + ' can clear it'
+          : ''),
+      )
+    }
+    let content = readFileSync(artifactPath, 'utf8')
+    const lockedAt = new Date().toISOString().replace(/\.\d{3}Z$/, 'Z')
+    content = setOrInsertField(content, 'Status', 'LOCKED', ['Phase'])
+    content = setOrInsertField(content, 'LockedAt', lockedAt, ['Status'])
+    const provisional = setOrInsertField(content, 'LockHash', '0'.repeat(64), ['LockedAt', 'Status'])
+    const lockHash = lockHashFromContent(provisional)
+    content = setOrInsertField(content, 'LockHash', lockHash, ['LockedAt', 'Status'])
+    writeFileSync(artifactPath, content, 'utf8')
+    const receipt = writeReceipt(runDir, artifact, artifactPath)
+    // B2: the commit is durable — the live fs route folds it on the next GET.
+    return {
+      artifact,
+      runId,
+      status: 'LOCKED',
+      lockedAt,
+      lockHash,
+      receipt,
+      blockers: [],
+    }
+  }
+
+  /** Reopen a LOCKED artifact to DRAFT (delete LockedAt/LockHash, invalidate downstream receipts). */
+  private reopenArtifact(root: string, runDir: string, runId: string, artifact: string, artifactPath: string, agent?: AgentLike | null): LockArtifactResult {
+    if (!existsSync(artifactPath)) throw new Error('Artifact not found: ' + artifact)
+    let content = readFileSync(artifactPath, 'utf8')
+
+    // T19 — DETERMINISTIC OPERATION IDENTITY. Reopen is the one genuinely DESTRUCTIVE
+    // operation here: it strips the lock fields and invalidates every downstream
+    // receipt, so running it twice by accident destroys evidence. A retry after a
+    // partial failure was previously indistinguishable from a fresh request.
+    //
+    // The id covers the INPUTS plus the STATE BEING REOPENED, and that third
+    // component is what makes the rule correct rather than merely present:
+    //   - a retry after a FAILED reopen still sees the same state, because a failed
+    //     reopen leaves the artifact locked — so the retry IS recognised, which is
+    //     the case the item exists for;
+    //   - a DELIBERATE second reopen after a REPAIR sees a different state, so it is
+    //     a different operation and runs — the legitimate workflow stays intact.
+    // Keying on `{runId, artifact}` alone would have made the second reopen a no-op
+    // and quietly broken reopen→fix→lock→reopen.
+    //
+    // The state is the artifact's BODY — its content with the lock fields normalised
+    // out — and NOT its `LockHash`. That distinction is a bug fix, found by T37's
+    // flake hunt: `LockHash` covers `LockedAt`, which is wall-clock truncated to the
+    // SECOND, so two locks of byte-identical content hash differently whenever the
+    // clock crosses a second boundary. Keying on it made this guard fire or not
+    // depending on timing — it failed 6 of 12 measured runs. The body is stable
+    // across a re-lock of identical content and differs as soon as the author
+    // changes anything that matters.
+    const bodyAtEntry = lockHashFromContent(
+      content.replace(/^[ \t]*Status:.*$/m, '').replace(/^[ \t]*LockedAt:.*\n?/m, ''),
+    )
+    const operation = operationId({ act: 'reopen', input: { runId, artifact, body: bodyAtEntry } })
+    if (findOperation(runDir, operation)?.outcome === 'applied') {
+      // This exact operation already completed on this exact state. Reported as a
+      // recognised repeat rather than executed again — a second strip-and-invalidate
+      // would destroy whatever the first one left behind.
+      throw new Error(
+        'reopen ' + artifact + ' is a recognised repeat of an operation already applied (operation ' +
+        operation + '); refusing to reopen it a second time',
+      )
+    }
+
+    content = content.replace(/^[ \t]*Status:.*$/m, 'Status: `DRAFT`')
+    content = content.replace(/^[ \t]*LockedAt:.*\n?/m, '')
+    content = content.replace(/^[ \t]*LockHash:.*\n?/m, '')
+    writeFileSync(artifactPath, content, 'utf8')
+    // Record the attempt AFTER it succeeded, best-effort: a failed index write must
+    // never change the outcome of an operation the caller already performed.
+    recordOperation(runDir, { id: operation, act: 'reopen', at: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'), outcome: 'applied' })
+    const hadReceipt = invalidateReceipt(runDir, artifact)
+    const stale = getStaleDownstreamPhases(runDir, artifact)
+    for (const entry of stale) invalidateReceipt(runDir, entry.artifact)
+    // B2: reopen reverts to DRAFT — the live fs route folds the reverted state.
+    // T1 (goals projection): re-arm the durable run goal (reopen un-blocks).
+    // ⚠ PHASE 0: only for a run that WAS started — the approval is read from the run's own Phase 0
+    // artifact here, so reopening an unapproved run cannot arm the goal init deliberately withheld.
+    try { this.resumeRunToGoal(agent, runId, this.readRunStartApproval(root, runId).approved) } catch { /* best-effort */ }
+    return {
+      artifact,
+      runId,
+      status: 'DRAFT',
+      lockedAt: null,
+      lockHash: null,
+      blockers: hadReceipt || stale.length > 0 ? ['Downstream receipts invalidated'] : [],
+    }
+  }
+
+  /**
+   * Lint an artifact with FULL canonical parity: runs the in-process ts-lint
+   * port (ts-lint.ts `lintRun`) against the whole run and filters the verdict
+   * lines to the requested artifact. `errors` = FAIL lines, `warnings` =
+   * WARN lines, `passed` = no FAIL (WARN-only passes, matching the canonical
+   * non-strict verdict).
+   */
+  async lintArtifact(runId: string, artifact?: string, agent?: AgentLike | null): Promise<LintArtifactResult> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) throw new Error('cannot resolve workspace control-plane root for this session')
+    const runDir = join(root, '.recursive', 'run', runId)
+    const target = artifact ?? getNextLegalPhase(runDir) ?? '00-requirements.md'
+    const artifactPath = join(runDir, target)
+    if (!existsSync(artifactPath)) {
+      return { artifact: target, runId, errors: ['Artifact not found'], warnings: [], passed: false }
+    }
+    const linted = await runTracked(this.jobs, {
+      kind: 'lint',
+      // The label is what the board shows, so it names the run AND the artifact.
+      label: 'lint ' + runId + ' ' + target,
+      // ⚠ THE OWNER — AND THIS IS THE ONE THAT FROZE EVERY LIVE RUN. `lockArtifact` calls this method
+      // (`runtime.ts` :1724) and a lock is the only way a run advances, so a refusal here stopped the
+      // chain at phase 0: all twelve artifacts stayed DRAFT, `.recursive/locks/` was never created, and
+      // `operations.jsonl` recorded no lock operation at all. The harness's refusal was
+      // "background jobs unavailable: no job controller serves this agent (load
+      // @deepseek-ai/dsh-tool-jobs in its composition)" — from a registry that WAS mounted, because the
+      // spec carried no owner and only the global layer was consulted.
+      owner: agentOwner(agent),
+      // NO TIMEOUT HERE, deliberately: a deadline would silently convert a slow-but-working
+      // lint into a failure, which is a policy change rather than visibility. The job gives
+      // the board a running entry and a kill switch, which is what the item asks for;
+      // `runTracked`'s `timeoutMs` stays available to a caller who wants a deadline.
+      run: async ({ report, signal }) => {
+        report('linting ' + target)
+        // A synchronous in-process linter cannot be interrupted mid-call, so the signal is
+        // honoured at the BOUNDARY. Stated plainly rather than implied: a kill settles the
+        // JOB — the board and the caller stop waiting — but a hung `lintRun` call itself
+        // runs to completion in this process, because JavaScript cannot pre-empt it.
+        if (signal.aborted) throw new Error('lint cancelled before it started')
+        return lintRun(root, runId)
+      },
+    })
+    // T39: record the run in the RUN LAYER, where the run id is known — see job-log.ts for why
+    // this is a file rather than an event subscription (an event carries a job id, not the run
+    // it belongs to, and parsing run ids back out of labels is a mapping that breaks silently).
+    recordJobRun(root, runId, { kind: 'lint', label: 'lint ' + runId + ' ' + target, result: linted })
+    if (linted.status !== 'completed' || linted.value === undefined) {
+      // A killed or failed job is reported through the EXISTING error path, so the tool's
+      // payload shape does not change and every existing assertion still holds.
+      return {
+        artifact: target,
+        runId,
+        errors: [linted.detail ?? linted.error ?? 'lint did not complete'],
+        warnings: [],
+        passed: false,
+      }
+    }
+    const stdout = [...linted.value.errors, ...linted.value.warnings].join('\n')
+    return parseLintOutput(stdout, target, runId)
+  }
+
+  /** Legacy structural fallback (kept for type reference; lintArtifact uses lintRun). */
+  async lintArtifactStructuralFallback(runId: string, artifact: string, agent?: AgentLike | null): Promise<LintArtifactResult> {
+    const root = await this.resolveRootFor(agent)
+    if (!root) throw new Error('cannot resolve workspace control-plane root for this session')
+    const runDir = join(root, '.recursive', 'run', runId)
+    const target = artifact ?? getNextLegalPhase(runDir) ?? '00-requirements.md'
+    const artifactPath = join(runDir, target)
+    if (!existsSync(artifactPath)) {
+      return { artifact: target, runId, errors: ['Artifact not found'], warnings: [], passed: false }
+    }
+    // Structural fallback (no vendored script available).
+    const content = readFileSync(artifactPath, 'utf8')
+    const errors: string[] = []
+    const warnings: string[] = []
+    const status = getLockStatus(artifactPath)
+    if (status === 'MISSING') errors.push('File missing')
+    else if (status === 'DRAFT') warnings.push('Artifact is DRAFT (not locked)')
+    else if (status === 'STALE_LOCK') errors.push('LockHash mismatch or missing lock fields')
+    if (!/^[ \t]*## TODO[ \t]*$/m.test(content)) errors.push('Missing ## TODO section')
+    for (const gate of ['Coverage', 'Approval']) {
+      if (!new RegExp('^[ \t]*' + gate + ':\s*(PASS|FAIL)\s*$', 'm').test(content)) warnings.push('Missing ' + gate + ' gate')
+    }
+    return { artifact: target, runId, errors, warnings, passed: errors.length === 0 }
+  }
+
+  /** Phase C R4: Layer 2 tool guard decision (caller of the transition set). */
+  guardTool(exec: ToolExecLike, root: string, runId: string, config?: EnforcementConfig): ToolGuardDecision {
+    const mode = (config ?? this.enforcementConfig).toolGuards
+    return evaluateToolGuard(exec, root, runId, mode)
+  }
+
+  /** Phase C R8: fs/observed tamper detection. */
+  detectTamper(targetPath: string, root: string, runId: string) {
+    return detectTamper(targetPath, root, runId)
+  }
+
+  /** Phase C R5: render the current-phase policy contract. */
+  renderPolicy(root: string, runId: string, folded: RecursivePhaseState | null): string {
+    return renderRecursivePolicy({ worktreeRoot: root, runId, folded, config: this.enforcementConfig } as PolicyContext)
+  }
+
+  /** Phase C R6: couple a gate-block to the goal service (graceful no-op). */
+  coupleGateBlockToGoal(goalService: unknown, agent: unknown, ref: unknown, reason: { code: string; message: string }): boolean {
+    return coupleGateBlockToGoal(goalService as never, agent, ref, reason)
+  }
+
+  /** Phase C R7: resolve the enforcement config (strict|advisory, default strict). */
+  get enforcementConfig(): EnforcementConfig {
+    return this._enforcementConfig ?? DEFAULT_ENFORCEMENT
+  }
+
+  setEnforcementConfig(config: unknown): EnforcementConfig {
+    this._enforcementConfig = resolveEnforcementConfig(config)
+    return this._enforcementConfig
+  }
+}
+
+/** set_or_insert_field: replace first field occurrence, else insert after the last listed after-field. */
+function setOrInsertField(content: string, fieldName: string, value: string, afterFields: string[]): string {
+  const line = fieldName + ': `' + value + '`'
+  const fieldRe = new RegExp('^[ \\t]*(?:[-*][ \\t]+)?' + escapeRegExp(fieldName) + ':\\s*.*$', 'm')
+  if (fieldRe.test(content)) {
+    return content.replace(fieldRe, line)
+  }
+  const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n')
+  let insertAt = 0
+  for (const afterField of afterFields) {
+    const afterRe = new RegExp('^[ \\t]*(?:[-*][ \\t]+)?' + escapeRegExp(afterField) + ':\\s*.*$', 'm')
+    for (let i = 0; i < lines.length; i++) {
+      if (afterRe.test(lines[i])) insertAt = Math.max(insertAt, i + 1)
+    }
+  }
+  lines.splice(insertAt, 0, line)
+  return lines.join('\n')
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+/**
+ * Parse the vendored lint-recursive-run.py stdout into a LintArtifactResult.
+ * [FAIL] lines -> errors, [WARN] lines -> warnings. When the run directory has
+ * multiple artifacts, FAIL/WARN lines carry the artifact path; we keep only the
+ * lines for the requested artifact (or all when the path is ambiguous).
+ */
+function parseLintOutput(stdout: string, target: string, runId: string): LintArtifactResult {
+  const errors: string[] = []
+  const warnings: string[] = []
+  const failRe = /^\[FAIL\]\s+(.*)$/gm
+  const warnRe = /^\[WARN\]\s+(.*)$/gm
+  const targetSuffix = target.replace(/^.*[\\/]/, '')
+  const isForTarget = (line: string) => {
+    const pathMatch = line.match(/[A-Za-z0-9_.-]+\.md/)
+    return !pathMatch || pathMatch[0] === targetSuffix
+  }
+  let m: RegExpExecArray | null
+  while ((m = failRe.exec(stdout)) !== null) {
+    if (isForTarget(m[1])) errors.push(m[1].trim())
+  }
+  while ((m = warnRe.exec(stdout)) !== null) {
+    if (isForTarget(m[1])) warnings.push(m[1].trim())
+  }
+  // If the target artifact appears nowhere in the output but the run was linted,
+  // keep the parsed errors/warnings (canonical script lints the whole run).
+  return { artifact: target, runId, errors, warnings, passed: errors.length === 0 }
+}
+

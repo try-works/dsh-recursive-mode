@@ -1,0 +1,721 @@
+/* ---- CHART 1: the overview — THE WHOLE GRAPH, ON THE VIEW A READER OPENS ---- */
+
+/**
+ * ⚠ TWO ROWS OF SIX, AND THIS IS THE ONE THING THE PREVIOUS VERSION GOT WRONG.
+ *
+ * The overview used to be twelve nodes in ONE row. It was 2854 units wide inside a reading
+ * column that measures 1141-1216 units, so a reader opening the page saw five of the twelve
+ * phases and had to scroll sideways to discover the other seven. Every invariant in this file
+ * was green while that shipped, because nothing ever compared the chart's width with the width
+ * of the box it lands in. THE WHOLE POINT OF AN OVERVIEW IS TO SEE THE WHOLE WORKFLOW, so the
+ * sequence wraps onto two rows of six, and the chart is 1128 units wide — narrower than the
+ * 1141 units the page gives it at a 1280px window (measured in headless Chromium, not derived
+ * from the token arithmetic) and narrower than the 1216 it gives it at 1440.
+ *
+ * HOW THE WRAP READS. Row 1 runs left to right (00-requirements .. 03-implementation-summary)
+ * and row 2 runs RIGHT TO LEFT (03.5-code-review .. 08-memory-impact), the way a wrapped line
+ * of text snakes back on itself. That is not a decoration: it is the only arrangement of
+ * six-plus-six in which the row boundary lands on a pair that can be drawn as ONE VERTICAL
+ * ARROW. The last phase of row 1 and the first of row 2 are joined by a real derived input edge
+ * (a spine edge, not a sequence-order pair), so the wrap is a short solid arrow straight down a
+ * single column — and the reader is told two things at once: where the sequence continues, and
+ * that the continuation is a dependency rather than an accident of layout.
+ *
+ * The alternative — both rows reading left to right — was worked out on paper and refused by
+ * arithmetic. The wrap edge would then run from column 5 of row 1 to column 0 of row 2, and a
+ * run long enough to cross the whole canvas passes over the source stubs of every other edge
+ * (which descend from row 1) AND the target stubs of every other edge (which descend into row
+ * 2), so it is crossed by all of them: four crossings instead of one.
+ *
+ * ⚠ AND THERE IS EXACTLY ONE CROSSING, DECLARED RATHER THAN HIDDEN. 02-to-be-plan reads the
+ * code review (column 4 of row 1 -> column 5 of row 2) and 03-implementation-summary reads the
+ * test summary (column 5 -> column 4): the two arrows swap columns, so they cross, like two
+ * one-way streets between the same pair of junctions. The bridge is declared to the engine
+ * (`reserve(..., inside)`) and re-derived by `check-workflow-map.mjs`, which accepts a declared
+ * pair only when it is a real containment or a touch within ONE stroke width — so the
+ * declaration cannot hide a collision, it can only state "these two strokes meet, here, on
+ * purpose". Every other pair of edges in this chart is drawn without crossing anything.
+ *
+ * WHAT THE LAYOUT KEEPS FROM THE ONE-ROW VERSION. Every one of the ${EDGES.length} directed edges is still
+ * drawn, one run each, in the same five shapes: a solid arrow for a required input, a dashed one
+ * for a conditional input, a dotted one for sequence order with no input edge at all, a thick one
+ * off the wildcard rail, and a violet arc for the two BACKWARD edges. The wildcard rail still
+ * spans the node row exactly. The dashed fan-in border still marks the phases that read more than
+ * one upstream artifact, and every node still states its own fan-in in words.
+ *
+ * WHAT MOVED, AND WHY. The human-decision markers used to float in a band 196 units above the
+ * node row, and the refusal bands sat 134 units below their own node — a detached strip that read
+ * as a legend rather than as a mark on a phase. Both are attached now: the amber marker sits
+ * three units above the node it annotates, and the hatched refusal band is the node's own next
+ * line, three units under its bottom edge. The vertical extent follows the content.
+ * `OVERVIEW_LIMITS` below states the width, height and empty-space budgets, and both `--verify`
+ * and `check-workflow-map.mjs` assert them against the emitted manifest.
+ */
+function drawOverview(api) {
+  const { PAD, LINE_PAD, CLS, FS, tw, lh, round, card, textEl, ruleH, ruleV, head, block } = api
+
+  /* ======================= 1. THE GRID =================================== */
+  const GUTTER = 40           // the left margin: the cross-run return arc lives in it, and nothing else
+  const COLS = 6
+  const NODE_GAP = 22         // the arrow between two adjacent boxes lives in this gap
+  const HEAD_L = 8            // the arrowhead, along the line
+  const SEQ_HALF = 4          // the arrowhead, across the line
+  const ANNOT_GAP = 3         // the refusal band sits this close under its node
+  const MARK_GAP = 3          // the human marker sits this close above its node
+  const LANE_STEP = 22        // one lane's run plus the label row under it
+  const LABEL_H = lh(FS[CLS.s])
+  const humanCol = (file) => (file === '05-manual-qa.md' ? 'qa-signoff'
+    : file === '03-implementation-summary.md' ? 'tdd-mode' : 'run-start')
+
+  const short = (file) => file.replace(/\.md$/, '')
+  const idxOf = Object.fromEntries(PHASES.map((p, i) => [p.file, i]))
+  const rowOf = (i) => Math.floor(i / COLS)
+  /**
+   * WHICH CANVAS COLUMN A PHASE SITS IN. Row 1 is written left to right; row 2 is written back
+   * the other way, so 03.5-code-review — the first phase of row 2 — lands in the SAME column as
+   * 03-implementation-summary, the last of row 1, and the row boundary is one vertical arrow
+   * rather than a run across the canvas. See the header for why that is a forced choice.
+   */
+  const colOf = (i) => (rowOf(i) === 0 ? i % COLS : COLS - 1 - (i % COLS))
+
+  /* The two lines every node carries under its name, and the widest of them, which is what sets
+     the node's width. The name itself may wrap at a hyphen; these two may not, because they are
+     the rows that make the twelve boxes a grid rather than a ragged shelf. */
+  const phaseLine = (p) => 'phase ' + p.phaseN + ' — ' + PURPOSES[p.file].label
+  const OTHER_W = Math.max(...PHASES.map((p) => Math.max(tw(phaseLine(p), FS[CLS.s]), tw(fanInText(p.file), FS[CLS.s]))))
+  const NODE_W = Math.ceil(OTHER_W + 2 * PAD)
+  const NAME_SLOT = round(lh(FS[CLS.t]) + 1)
+  const NODE_H = round(6 + 2 * NAME_SLOT + lh(FS[CLS.s]) + 1 + lh(FS[CLS.s]) + 6)
+  const PITCH = NODE_W + NODE_GAP
+  const colX = (c) => round(GUTTER + c * PITCH)
+  const nodeX = (i) => colX(colOf(i))
+  const nodeRight = (i) => round(nodeX(i) + NODE_W)
+  const rowW = COLS * NODE_W + (COLS - 1) * NODE_GAP
+  const GRID_R = round(GUTTER + rowW)
+  /**
+   * THE RIGHT-HAND CHANNEL IS NOT DECORATION. The reopen arc leaves the last node of row 2
+   * through its right edge and climbs back to row 1 in this margin, which is the one vertical
+   * line on the canvas that crosses nothing at all: everything else is inside the grid.
+   */
+  const RISER_X = round(GRID_R + 9)
+  const W = Math.ceil(GRID_R + 24)
+
+  /** The node's name, split at a hyphen when it cannot fit on one line. */
+  const NAME_W = NODE_W - 2 * PAD
+  const nameLinesOf = (file) => {
+    const n = short(file)
+    if (tw(n, FS[CLS.t]) <= NAME_W) return [n]
+    for (let k = n.lastIndexOf('-'); k > 0; k = n.lastIndexOf('-', k - 1)) {
+      const a = n.slice(0, k), b = n.slice(k + 1)
+      if (tw(a, FS[CLS.t]) <= NAME_W && tw(b, FS[CLS.t]) <= NAME_W) return [a, b]
+    }
+    throw new Error('overview chart: the node label "' + n + '" does not fit in ' + NAME_W
+      + ' units and cannot be split at a hyphen — widen the grid or shorten the name')
+  }
+  const NAMES = Object.fromEntries(PHASES.map((p) => [p.file, nameLinesOf(p.file)]))
+  for (const p of PHASES) {
+    if (NAMES[p.file].length > 2) throw new Error('overview chart: ' + p.file + ' needs more than two name lines')
+    if (p.human && NAMES[p.file].length > 1) throw new Error('overview chart: ' + p.file + ' has both a human marker and a two-line name')
+  }
+
+  /* ======================= 2. THE EDGES, CLASSIFIED ====================== */
+  /* The LABEL vocabulary is the derived edge kind, exactly as it was: an edge between two
+     adjacent phases is a `spine`, anything else is a `lane`, and the wildcard branch is a
+     `wildcard stub`. Both checkers build the sixteen expected labels from the linter's own input
+     map and compare them with what the chart says it drew, so the drawing may change shape but
+     the words may not. */
+  const spine = []
+  const lanes = []
+  const wild = []
+  for (const edge of EDGES) {
+    if (edge.kind === 'wildcard') { wild.push(edge); continue }
+    const s = idxOf[edge.from], t = idxOf[edge.to]
+    if (s === undefined || t === undefined) throw new Error('overview chart: unknown edge endpoint ' + edge.from + ' -> ' + edge.to)
+    if (!(s < t)) throw new Error('overview chart: edge ' + edge.from + ' -> ' + edge.to + ' does not run forward in PHASE_SEQUENCE')
+    if (t - s === 1) spine.push(edge)
+    else lanes.push(edge)
+  }
+  const seqOnly = []
+  for (let i = 0; i + 1 < PHASES.length; i++) {
+    if (!spine.some((e) => idxOf[e.from] === i)) seqOnly.push(i)
+  }
+  if (seqOnly.length !== 4) {
+    throw new Error('overview chart: expected exactly 4 adjacent pairs with no input edge, got ' + seqOnly.length
+      + ' — spine: ' + spine.map((e) => e.from + '->' + e.to).join(', '))
+  }
+  /* ⚠ THE PHYSICAL CLASSIFICATION, ALSO ASSERTED. The canvas has two rows, so every edge is
+     either inside one row or across the boundary — and the counts below are facts about this
+     edge set on a six-plus-six grid, not preferences. If the source ever grows an edge that
+     breaks one of them, the generator stops instead of drawing a picture whose arithmetic no
+     longer holds. */
+  const sameRow = (e) => rowOf(idxOf[e.from]) === rowOf(idxOf[e.to])
+  const crossSpines = spine.filter((e) => !sameRow(e))
+  const rowSpines = spine.filter(sameRow)
+  const crossLanes = lanes.filter((e) => !sameRow(e))
+  const rowLanes = lanes.filter(sameRow)
+  if (PHASES.length !== 2 * COLS) throw new Error('overview chart: the grid is ' + COLS + ' columns and the run is ' + PHASES.length + ' phases')
+  if (crossSpines.length !== 1 || rowSpines.length !== 6) {
+    throw new Error('overview chart: expected exactly one spine edge across the row boundary and six inside the rows, got '
+      + crossSpines.length + ' + ' + rowSpines.length)
+  }
+  if (rowLanes.length !== 3 || crossLanes.length !== 4) {
+    throw new Error('overview chart: expected 3 lanes inside a row and 4 across the boundary, got ' + rowLanes.length + ' + ' + crossLanes.length)
+  }
+  const wrap = crossSpines[0]
+  if (idxOf[wrap.from] !== COLS - 1 || idxOf[wrap.to] !== COLS) {
+    throw new Error('overview chart: the row boundary must fall on the spine edge ' + PHASES[COLS - 1].file
+      + ' -> ' + PHASES[COLS].file + ', not on ' + wrap.from + ' -> ' + wrap.to)
+  }
+  const laneOf = (from, to) => {
+    const e = lanes.find((x) => x.from === from && x.to === to)
+    if (!e) throw new Error('overview chart: no lane ' + from + ' -> ' + to)
+    return e
+  }
+  const L02 = laneOf(PHASES[0].file, PHASES[2].file)   // 00-requirements -> 01-as-is
+  const L04 = laneOf(PHASES[0].file, PHASES[4].file)   // 00-requirements -> 02-to-be-plan
+  const L24 = laneOf(PHASES[2].file, PHASES[4].file)   // 01-as-is -> 02-to-be-plan
+  const L46 = laneOf(PHASES[4].file, PHASES[6].file)   // 02-to-be-plan -> 03.5-code-review
+  const L47 = laneOf(PHASES[4].file, PHASES[7].file)   // 02-to-be-plan -> 04-test-summary
+  const L48 = laneOf(PHASES[4].file, PHASES[8].file)   // 02-to-be-plan -> 05-manual-qa
+  const L57 = laneOf(PHASES[5].file, PHASES[7].file)   // 03-implementation-summary -> 04-test-summary
+  void crossLanes
+
+  /* ======================= 3. THE VERTICAL STACK ========================= */
+  /* Every band is measured from the one above it, so the height of the chart follows its
+     content: nothing sits at a chosen y, and a band that grows pushes the rest down. */
+  const MARK_H = round(LABEL_H + 2)                       // the amber marker, one text line tall
+  const MARK_BAND = round(MARK_H + MARK_GAP)              // the strip above a row a marker may occupy
+  const ANNOT_H = Math.round(2 * PAD + LABEL_H)           // the refusal band, one text line tall
+  const TOP_LEVELS = 4                                   // 0->2, 2->4, 0->4, and the reopen's return run
+  const MID_LEVELS = 3                                   // 4->6, 4->8, 5->7 (the other two cross vertically)
+
+  let y = 0
+  const titleY = y
+  y = round(y + lh(FS[CLS.a]) + 8)
+
+  const topTop = y
+  const topY = (k) => round(topTop + (TOP_LEVELS - 1 - k) * LANE_STEP)
+  y = round(topTop + TOP_LEVELS * LANE_STEP + 10)
+
+  const rowATop = round(y + MARK_BAND)
+  const rowABottom = round(rowATop + NODE_H)
+  const annotATop = round(rowABottom + ANNOT_GAP)
+  y = round(annotATop + ANNOT_H + 8)
+
+  const midTop = y
+  const midY = (k) => round(midTop + k * LANE_STEP)
+  y = round(midTop + MID_LEVELS * LANE_STEP + 8)
+
+  const rowBTop = round(y + MARK_BAND)
+  const rowBBottom = round(rowBTop + NODE_H)
+  const annotBTop = round(rowBBottom + ANNOT_GAP)
+  y = round(annotBTop + ANNOT_H + 8)
+
+  /* ⚠ THE REVISE LOOP LIVES BETWEEN ROW 2 AND THE WILDCARD RAIL, and both of its verticals stand
+     in the FREE COLUMN at the right-hand end of a node — the part of the node's own footprint
+     that its refusal band does not occupy. That is what keeps the loop from crossing the rail at
+     all: it never goes below it. */
+  const reviseShelfY = round(y + 14)
+  y = round(reviseShelfY + 16)
+
+  const railTop = y
+  const railH = Math.round(2 * PAD + lh(FS[CLS.t]) + 1 + lh(FS[CLS.s]) + 1 + lh(FS[CLS.s]))
+  y = round(railTop + railH + 14)
+
+  /* ======================= 4. TWO HELPERS THAT NEED THE METRIC =========== */
+  /** Is this candidate box free of everything reserved so far? A contained box is free by definition. */
+  const fitsHere = (box) => api.boxes.every((o) => {
+    const ix = Math.min(box.x + box.w, o.x + o.w) - Math.max(box.x, o.x)
+    const iy = Math.min(box.y + box.h, o.y + o.h) - Math.max(box.y, o.y)
+    if (ix <= 0.05 || iy <= 0.05) return true
+    return box.x >= o.x && box.x + box.w <= o.x + o.w && box.y >= o.y && box.y + box.h <= o.y + o.h
+  })
+  /**
+   * THE FIRST x WHERE A ONE-LINE LABEL FITS, solved rather than guessed. It returns null when
+   * there is no slot: an edge's label is decoration on top of the mark that carries the meaning,
+   * and a label that cannot fit is dropped rather than drawn over a stroke. The four cross-row
+   * labels are required (they name the shortest, least obvious edges in the picture) and they
+   * throw instead.
+   */
+  const putLabel = (text, yTop, from, to, must) => {
+    const w = tw(text, FS[CLS.s])
+    for (let x = round(from); x + w <= to; x = round(x + 2)) {
+      if (fitsHere({ x, y: yTop, w, h: LABEL_H })) { textEl(x, yTop, CLS.s, text); return x }
+    }
+    if (must) throw new Error('overview chart: no free slot for the label "' + text + '" between ' + round(from) + ' and ' + round(to))
+    return null
+  }
+
+  /* ======================= 5. THE NODES ================================== */
+  /**
+   * THE FREE COLUMN UNDER A NODE. A refusal band is as wide as its own label, and everything that
+   * has to pass a node's bottom edge — a lane on its way down, a wildcard stub on its way up, a
+   * back edge re-entering — travels in the strip to the right of it. The strip is measured per
+   * node, and a node whose label leaves too little room is a build failure rather than a stroke
+   * drawn through a hatched band.
+   */
+  const bandText = (file) => {
+    const marks = REFUSAL_MARKS.filter((r) => r.nodes.includes(file))
+    const names = marks.filter((r) => r.nodes.length < PHASES.length).map((r) => r.short).join(' · ')
+    return names === '' ? 'any lock or write' : names
+  }
+  const annotW = (file) => Math.ceil(tw(bandText(file), FS[CLS.s]) + 2 * PAD)
+  const freeFrom = (i) => round(nodeX(i) + annotW(PHASES[i].file))
+  const freeX = (i, k) => round(nodeRight(i) - 11 - 12 * k)
+  const needColumn = (i, k, what) => {
+    const x = freeX(i, k)
+    if (!(round(x - LINE_PAD - 1) >= freeFrom(i))) {
+      throw new Error('overview chart: no free column for ' + what + ' under node ' + PHASES[i].file
+        + ' — the refusal band leaves only ' + round(nodeRight(i) - freeFrom(i)) + ' units')
+    }
+    return x
+  }
+
+  PHASES.forEach((p, i) => {
+    const x = nodeX(i)
+    const top = rowOf(i) === 0 ? rowATop : rowBTop
+    const multi = sourcesOf(p.file) > 1
+    const node = card(x, top, NODE_W, NODE_H, multi ? 'dg-box dg-box-fan' : 'dg-box', 'node ' + p.file)
+    const names = NAMES[p.file]
+    /* The name slot is two lines tall for every node, because one name in the run needs two; a
+       one-line name is CENTRED in that slot rather than pinned to its top, so the eleven short
+       names do not read as eleven labels with a gap under them. */
+    const nameY = names.length === 1 ? round(top + 6 + NAME_SLOT / 2) : round(top + 6)
+    names.forEach((line, k) => {
+      textEl(round(x + PAD), round(nameY + k * NAME_SLOT), CLS.t, line, node)
+    })
+    textEl(round(x + PAD), round(top + 6 + 2 * NAME_SLOT), CLS.s, phaseLine(p), node)
+    textEl(round(x + PAD), round(top + 6 + 2 * NAME_SLOT + lh(FS[CLS.s]) + 1), CLS.s, fanInText(p.file), node)
+
+    /* THE HUMAN-DECISION MARKER, three units above the node it annotates — not in a band of its
+       own, which is where it used to float. It is a card of its own so that the legend's swatch
+       and this box are the same shape, and so the diamond inside it is a declared containment
+       rather than ink painted over a border. */
+    if (p.human) {
+      const gate = humanCol(p.file)
+      const w = Math.ceil(17 + tw(gate, FS[CLS.s]) + 5)
+      const mx = round(x + (NODE_W - w) / 2)
+      const mTop = round(top - MARK_GAP - MARK_H)
+      const m = card(mx, mTop, w, MARK_H, 'dg-box-human', 'human decision marker ' + p.file)
+      head([[round(mx + 4), round(mTop + MARK_H / 2)], [round(mx + 9), round(mTop + 2)],
+        [round(mx + 14), round(mTop + MARK_H / 2)], [round(mx + 9), round(mTop + MARK_H - 2)]],
+      'dg-mark', 'decision diamond ' + p.file, m)
+      textEl(round(mx + 17), round(mTop + 1), CLS.s, gate, m)
+    }
+
+    /* THE REFUSAL BAND — the node's own next line, and it names the NARROWEST rule that bites
+       there, which is why the picture reads as a refusal surface rather than as twelve identical
+       hatched strips: three built-in rules fire on a tool pattern alone and bite everywhere, and
+       the named baselines bite where the phase number selects them. */
+    const annotTop = rowOf(i) === 0 ? annotATop : annotBTop
+    const band = card(x, annotTop, annotW(p.file), ANNOT_H, 'dg-box-refuse', 'refusal band ' + p.file)
+    textEl(round(x + PAD), round(annotTop + (ANNOT_H - LABEL_H) / 2), CLS.s, bandText(p.file), band)
+  })
+
+  /* ======================= 6. THE WILDCARD RAIL ========================== */
+  /* ⚠ THE RAIL IS RESERVED BEFORE ANY VERTICAL STUB THAT CROSSES IT, because the only overlap the
+     engine allows is a declared one and a declaration can only name a box that exists. The rail
+     spans the node row EXACTLY — both checkers assert that — and its own text is placed against
+     its right-hand edge, where the two phases it describes are. */
+  const rail = card(GUTTER, railTop, rowW, railH, 'dg-box-rail', 'the wildcard input rail')
+  const railLines = [
+    [CLS.t, 'EVERY PRESENT ARTIFACT EXCEPT ITSELF — the wildcard input, declared by ' + wild.length + ' phases'],
+    [CLS.s, 'RUN_ARTIFACT_SEQUENCE.filter(a => present.has(a) && a !== thisFile) — ' + WILDCARD_SOURCES + ' possible sources, and NO single one of them is required'],
+    [CLS.s, 'Drawn as ONE rail with ' + wild.length + ' thick arrows rather than as ' + (wild.length * WILDCARD_SOURCES) + ' lines, because a bundle of eleven into one node is the picture that stops being readable.'],
+  ]
+  const railTextX = round(GUTTER + rowW - Math.max(...railLines.map(([cls, s]) => tw(s, FS[cls]))) - PAD)
+  let railY = round(railTop + PAD)
+  for (const [cls, s] of railLines) {
+    textEl(railTextX, railY, cls, s, rail)
+    railY = round(railY + lh(FS[cls]) + 1)
+  }
+
+  /* THE WILDCARD STUBS — one thick arrow per phase that reads the wildcard, rising from the rail's
+     top edge into the node's own bottom edge, in the free column beside its refusal band. Row 2's
+     wildcard phases are 06-decisions-update and 08-memory-impact. */
+  for (const edge of wild) {
+    const i = idxOf[edge.to]
+    if (rowOf(i) !== 1) throw new Error('overview chart: the wildcard stub into ' + edge.to + ' is not in row 2, where the rail is')
+    const x = needColumn(i, 0, 'the wildcard stub into ' + edge.to)
+    head([[x, rowBBottom], [round(x - SEQ_HALF), round(rowBBottom + HEAD_L)], [round(x + SEQ_HALF), round(rowBBottom + HEAD_L)]],
+      'dg-head-wide', 'wildcard head ' + edge.to)
+    ruleV(x, round(rowBBottom + HEAD_L), round(railTop - rowBBottom - HEAD_L), 'dg-line-wide', 'wildcard stub ' + edge.to)
+  }
+
+  /* ======================= 7. ROW 1's THREE LANES ======================== */
+  /**
+   * The three lanes inside row 1 keep the shape the one-row chart already used: a stub up from the
+   * source node's top edge, a run in its own level of the band above the row, a stub down into the
+   * target's top edge, and an arrowhead. `graphBands` SOLVES the level order from the edges' own
+   * intervals so that no run crosses another; it is handed the three lanes and must fit them in
+   * one band, which is asserted below rather than assumed.
+   */
+  const toLane = (edge) => ({ edge, s: colOf(idxOf[edge.from]), t: colOf(idxOf[edge.to]) })
+  const [topBand, topSpare] = graphBands([toLane(L02), toLane(L04), toLane(L24)])
+  if (topSpare.length !== 0 || topBand.length !== 3) {
+    throw new Error('overview chart: row 1 needs exactly one routing band above it, got ' + topBand.length + ' + ' + topSpare.length)
+  }
+  /* SOURCE side: the farther lane attaches LEFTMOST, so its long stub rises clear of every nearer
+     run. TARGET side: the farther lane attaches RIGHTMOST, so the nearer edge's run ends before
+     that stub comes down. Both directions are needed; the engine refuses either mistake. */
+  const attach = (file, side, list, step) => {
+    const base = side === 'out' ? round(nodeRight(idxOf[file]) - 6) : round(nodeX(idxOf[file]) + 6)
+    const sorted = [...list].sort((a, b) => (side === 'out' ? b.dist - a.dist : a.dist - b.dist))
+    sorted.forEach((e, j) => { e[side] = round(side === 'out' ? base - (sorted.length - 1 - j) * step : base + j * step) })
+  }
+  topBand.forEach((e, k) => { e.dist = k })
+  attach(PHASES[0].file, 'out', topBand.filter((e) => e.edge.from === PHASES[0].file), 12)
+  attach(PHASES[2].file, 'out', topBand.filter((e) => e.edge.from === PHASES[2].file), 12)
+  attach(PHASES[2].file, 'in', topBand.filter((e) => e.edge.to === PHASES[2].file), 12)
+  attach(PHASES[4].file, 'in', topBand.filter((e) => e.edge.to === PHASES[4].file), 12)
+
+  let laneLabelsDrawn = 0
+  const topHeads = topBand.map((e) => ({ x: e.in, lo: round(e.in - SEQ_HALF) }))
+  for (const e of topBand) {
+    const yy = topY(e.dist)
+    const xs = e.out, xt = e.in
+    const dash = e.edge.kind === 'conditional'
+    const line = dash ? 'dg-line-cond' : 'dg-line'
+    const headCls = dash ? 'dg-head-cond' : 'dg-head'
+    /* WHERE A RUN ENDS. It stops one arrowhead-length short of its target stub — the arrowhead
+       covers the join — and short of every FOREIGN arrowhead it would otherwise reach, because two
+       edges that leave the same node put their stubs at the same x and the shorter one's head would
+       otherwise sit inside the longer one's run. */
+    const foreign = topHeads.filter((h) => h.x !== xt && h.lo > xs).map((h) => h.lo)
+    const runEnd = round(Math.max(round(xs + LINE_PAD + 1),
+      Math.min(round(xt - HEAD_L), ...(foreign.length ? foreign : [Infinity])) - 1))
+    const run = ruleH(xs, yy, round(runEnd - xs), line, 'lane ' + e.edge.from + ' -> ' + e.edge.to)
+    ruleV(xs, yy, round(rowATop - yy), line, 'stub out ' + e.edge.from, run)
+    const stubT = ruleV(xt, yy, round(rowATop - HEAD_L - yy), line, 'stub in ' + e.edge.to, run)
+    head([[xt, rowATop], [round(xt - SEQ_HALF), round(rowATop - HEAD_L)], [round(xt + SEQ_HALF), round(rowATop - HEAD_L)]],
+      headCls, 'lane arrow ' + e.edge.to, stubT)
+    const label = short(e.edge.from) + (dash ? ' · when present' : '')
+    if (putLabel(label, round(yy + LINE_PAD + 1), round(xs + 2), round(runEnd - 2)) !== null) laneLabelsDrawn++
+  }
+
+  /* ======================= 8. THE ROW BOUNDARY =========================== */
+  /**
+   * ⚠ THE WRAP IS ONE VERTICAL ARROW, AND IT IS A REAL EDGE RATHER THAN A SEQUENCE MARK. It leaves
+   * the bottom of the last node of row 1 in the free column beside that node's refusal band and
+   * lands on the top edge of the first node of row 2, in the same canvas column. Because both ends
+   * are in one column there is no run at all: this is the one edge in the chart whose whole drawing
+   * is a single stroke, and it is the reason the rows are drawn in opposite directions.
+   */
+  const WRAP_X = needColumn(idxOf(wrap.from), 0, 'the row-boundary spine out of ' + wrap.from)
+  const wrapArrival = needColumn(idxOf(wrap.to), 0, 'the row-boundary spine into ' + wrap.to)
+  if (WRAP_X !== wrapArrival) throw new Error('overview chart: the row boundary is not a single column')
+  const wrapDash = wrap.kind === 'conditional'
+  const wrapRun = ruleV(WRAP_X, round(rowABottom + HEAD_L), round(rowBTop - rowABottom - HEAD_L),
+    wrapDash ? 'dg-line-cond' : 'dg-line', 'spine ' + wrap.from + ' -> ' + wrap.to)
+  head([[WRAP_X, rowBTop], [round(WRAP_X - SEQ_HALF), round(rowBTop - HEAD_L)], [round(WRAP_X + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    wrapDash ? 'dg-head-cond' : 'dg-head', 'spine head ' + wrap.to, wrapRun)
+
+  /* ======================= 9. THE FOUR CROSS-ROW LANES =================== */
+  /**
+   * ⚠ THE LEVELS BELOW ARE SOLVED, AND EVERY ALTERNATIVE WAS REFUSED BY ARITHMETIC RATHER THAN BY
+   * TASTE. A run in the band between the rows is crossed by:
+   *   · any SOURCE stub inside its x-span that reaches DEEPER than the run (stubs descend from
+   *     row 1 down to their own level), and
+   *   · any TARGET stub inside its x-span that STARTS ABOVE the run (stubs descend from their own
+   *     level into row 2).
+   * Solving the four lanes against those two rules, and against the two column x-positions each
+   * node's free strip allows, gives — from the row downwards:
+   *
+   *   level 0   02-to-be-plan -> 03.5-code-review            (column 4 -> 5)
+   *   level 1   02-to-be-plan -> 05-manual-qa                (column 4 -> 3)
+   *   level 2   03-implementation-summary -> 04-test-summary  (column 5 -> 4)
+   *
+   * and the two remaining cross-row edges need no level at all, because both of their ends are in
+   * ONE column: 02-to-be-plan -> 04-test-summary (column 4 -> 4) and the row-boundary spine drawn
+   * above (column 5 -> 5). Levels 0 and 2 are the single pair that cannot be separated — their
+   * arrows swap columns, so they cross like two one-way streets between the same two junctions —
+   * and that one bridge is DECLARED to the engine and re-derived by the checker. Every other pair,
+   * including all the pairs the naive interval rule calls "nested", is clean.
+   */
+  const X46 = needColumn(idxOf(L46.from), 0, 'the lane out of ' + L46.from)
+  const X47 = needColumn(idxOf(L47.from), 1, 'the straight-down lane out of ' + L47.from)
+  const X48 = needColumn(idxOf(L48.from), 2, 'the lane out of ' + L48.from)
+  const X57 = needColumn(idxOf(L57.from), 2, 'the lane out of ' + L57.from)
+  const T46 = round(nodeX(idxOf(L46.to)) + 6)
+  const T48 = round(nodeX(idxOf(L48.to)) + 6)
+  const T57 = round(nodeX(idxOf(L57.to)) + 142)
+  for (const [x, i, what] of [[T46, idxOf[L46.to], L46.to], [T48, idxOf[L48.to], L48.to], [T57, idxOf[L57.to], L57.to]]) {
+    if (!(x >= nodeX(i) && x <= nodeRight(i))) throw new Error('overview chart: the arrival of ' + what + ' is not on its own node')
+  }
+  /* The three assertions the level order depends on. Each is a coordinate fact, and each would
+     otherwise be a stroke drawn through another stroke that only a reader would notice. */
+  if (!(T57 > X47)) throw new Error('overview chart: the level-2 run would cross the straight-down lane out of ' + L47.from)
+  if (!(WRAP_X > X57)) throw new Error('overview chart: the row-boundary spine would be crossed by the level-2 run')
+  if (!(X46 > T57)) throw new Error('overview chart: the level-0 source stub would be crossed by the level-2 run')
+
+  /* Level 2 FIRST, because the level-0 lane declares its bridge against THIS run and a declaration
+     can only name a box that already exists. */
+  const l57Dash = L57.kind === 'conditional'
+  const l57Line = l57Dash ? 'dg-line-cond' : 'dg-line'
+  const l57Run = ruleH(T57, midY(2), round(X57 - T57), l57Line, 'lane ' + L57.from + ' -> ' + L57.to)
+  ruleV(X57, rowABottom, round(midY(2) - rowABottom), l57Line, 'stub cross out ' + L57.from, l57Run)
+  const l57StubT = ruleV(T57, round(rowBTop - HEAD_L), round(midY(2) - rowBTop + HEAD_L), l57Line, 'stub cross in ' + L57.to, l57Run)
+  head([[T57, rowBTop], [round(T57 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T57 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    l57Dash ? 'dg-head-cond' : 'dg-head', 'lane arrow ' + L57.to, l57StubT)
+  if (putLabel(short(L57.from) + (l57Dash ? ' · when present' : ''), round(midY(2) + LINE_PAD + 1), round(T57 + 10), round(X57 - 2), true) !== null) laneLabelsDrawn++
+
+  /* Level 1, and the straight-down lane. 02-to-be-plan -> 04-test-summary has both ends in column
+     4, so it is one stroke with an arrowhead on it and no run at all. */
+  const l48Run = ruleH(T48, midY(1), round(X48 - T48), 'dg-line', 'lane ' + L48.from + ' -> ' + L48.to)
+  ruleV(X48, rowABottom, round(midY(1) - rowABottom), 'dg-line', 'stub cross out ' + L48.from, l48Run)
+  const l48StubT = ruleV(T48, round(rowBTop - HEAD_L), round(midY(1) - rowBTop + HEAD_L), 'dg-line', 'stub cross in ' + L48.to, l48Run)
+  head([[T48, rowBTop], [round(T48 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T48 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L48.to, l48StubT)
+  if (putLabel(short(L48.from), round(midY(1) + LINE_PAD + 1), round(T48 + 10), round(X48 - 2), true) !== null) laneLabelsDrawn++
+
+  const l47Run = ruleV(X47, round(rowABottom + HEAD_L), round(rowBTop - rowABottom - HEAD_L), 'dg-line', 'lane ' + L47.from + ' -> ' + L47.to)
+  head([[X47, rowBTop], [round(X47 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(X47 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L47.to, l47Run)
+  if (putLabel(short(L47.from), round(midY(2) + LINE_PAD + 1), round(X47 + 10), round(Math.min(X57, WRAP_X) - 2), true) !== null) laneLabelsDrawn++
+
+  /* Level 0, AND THE BRIDGE. Its target stub is declared against the level-2 run: that pair is the
+     one geometric fact in this chart that is not a containment — the two arrows swap columns and
+     their strokes meet in a five-by-five square. The checker accepts a declared pair only when it is
+     a real containment OR a touch within one stroke width, so the declaration can never be widened
+     into a hiding place for an accidental collision. */
+  const l46Run = ruleH(X46, midY(0), round(T46 - X46), 'dg-line', 'lane ' + L46.from + ' -> ' + L46.to)
+  ruleV(X46, rowABottom, round(midY(0) - rowABottom), 'dg-line', 'stub cross out ' + L46.from, l46Run)
+  const l46StubT = ruleV(T46, midY(0), round(rowBTop - HEAD_L - midY(0)), 'dg-line', 'stub cross in ' + L46.to, l57Run)
+  head([[T46, rowBTop], [round(T46 - SEQ_HALF), round(rowBTop - HEAD_L)], [round(T46 + SEQ_HALF), round(rowBTop - HEAD_L)]],
+    'dg-head', 'lane arrow ' + L46.to, l46StubT)
+  if (putLabel(short(L46.from), round(midY(0) + LINE_PAD + 1), round(T46 + 10), round(X46 - 2), true) !== null) laneLabelsDrawn++
+
+  /* ======================= 10. THE IN-ROW MARKS ========================== */
+  /**
+   * A solid arrow in the gap between two adjacent phases that really do have an input edge, and a
+   * dotted one between the four adjacent pairs that do not. Row 2's arrows point LEFT, because that
+   * is the direction row 2 reads; what separates the two marks is the SHAPE, and the legend says so,
+   * exactly as it did when every arrow pointed the same way. The row boundary is skipped here: it
+   * was drawn above as a single vertical stroke.
+   */
+  let spineMarks = 0
+  let seqMarks = 0
+  for (let i = 0; i + 1 < PHASES.length; i++) {
+    if (i === idxOf[wrap.from]) continue
+    if (rowOf(i) !== rowOf(i + 1)) throw new Error('overview chart: the only row boundary is ' + wrap.from + ' -> ' + wrap.to)
+    const a = colOf(i), b = colOf(i + 1)
+    if (Math.abs(a - b) !== 1) throw new Error('overview chart: adjacent phases ' + PHASES[i].file + ' and ' + PHASES[i + 1].file + ' are not in adjacent columns')
+    const rightward = b > a
+    const edge = spine.find((e) => idxOf[e.from] === i)
+    const dotted = !edge
+    const yTop = rowOf(i) === 0 ? rowATop : rowBTop
+    const cym = round(yTop + NODE_H / 2)
+    const start = rightward ? round(nodeRight(i) + 2) : round(nodeX(i) - 2)
+    const tip = rightward ? round(nodeX(i + 1) - 2) : round(nodeRight(i + 1) + 2)
+    const w = round(Math.abs(tip - start) - HEAD_L)
+    if (!(w > 0)) throw new Error('overview chart: no room for the arrow between ' + PHASES[i].file + ' and ' + PHASES[i + 1].file)
+    const from = rightward ? start : round(start - w)
+    const dash = edge && edge.kind === 'conditional'
+    const klass = dotted ? 'dg-line-seq' : dash ? 'dg-line-cond' : 'dg-line'
+    const headCls = dotted ? 'dg-head-seq' : dash ? 'dg-head-cond' : 'dg-head'
+    const label = dotted
+      ? 'sequence link ' + PHASES[i].file + ' -> ' + PHASES[i + 1].file
+      : 'spine ' + PHASES[i].file + ' -> ' + PHASES[i + 1].file
+    const run = ruleH(from, cym, w, klass, label)
+    const points = rightward
+      ? [[tip, cym], [round(tip - HEAD_L), round(cym - SEQ_HALF)], [round(tip - HEAD_L), round(cym + SEQ_HALF)]]
+      : [[tip, cym], [round(tip + HEAD_L), round(cym - SEQ_HALF)], [round(tip + HEAD_L), round(cym + SEQ_HALF)]]
+    head(points, headCls, (dotted ? 'sequence head ' : 'spine head ') + PHASES[i + 1].file, run)
+    if (dotted) seqMarks++; else spineMarks++
+  }
+  if (spineMarks !== 6 || seqMarks !== 4) {
+    throw new Error('overview chart: expected 6 spine arrows and 4 sequence links in the gaps, drew ' + spineMarks + ' + ' + seqMarks)
+  }
+
+  /* ======================= 11. THE TWO BACKWARD EDGES ==================== */
+  /**
+   * ⚠ BOTH BACK EDGES ARE SHORT LOOPS HERE, AND THAT IS A GAIN RATHER THAN A COMPROMISE. In a
+   * single-row chart a backward edge has to travel the whole width of the canvas to re-enter a node
+   * to its left. With two rows, 04-test-summary -> 03.5-code-review is a hop between two
+   * neighbouring columns of row 2, and 03.5-code-review -> 02-to-be-plan is a hop from the last
+   * column of row 2 to the neighbouring column of row 1 — the two shortest backward hops the
+   * topology allows. Each is drawn the way it always was: OUT of the source's bottom or right edge,
+   * along a shelf of its own, and back UP into the target's own free column.
+   */
+  /* REVISE: row 2 column 4 -> row 2 column 5. The loop lives between row 2 and the rail, so it
+     crosses neither the rail nor any lane. */
+  const reviseTo = idxOf['03.5-code-review.md']
+  const reviseFrom = idxOf['04-test-summary.md']
+  const RV_DROP = needColumn(reviseFrom, 0, 'the REVISE drop')
+  const RV_UP = needColumn(reviseTo, 0, 'the REVISE entry')
+  if (!(RV_UP > RV_DROP)) throw new Error('overview chart: the REVISE loop would run backwards')
+  ruleV(RV_DROP, rowBBottom, round(reviseShelfY - rowBBottom), 'dg-line-loop', 'revise drop 03.5-code-review.md')
+  const rvShelf = ruleH(RV_DROP, reviseShelfY, round(RV_UP - RV_DROP), 'dg-line-loop', 'revise shelf 03.5-code-review.md')
+  const rvRiser = ruleV(RV_UP, round(rowBBottom + HEAD_L), round(reviseShelfY - rowBBottom - HEAD_L), 'dg-line-loop', 'revise riser 03.5-code-review.md', rvShelf)
+  head([[RV_UP, rowBBottom], [round(RV_UP - SEQ_HALF), round(rowBBottom + HEAD_L)], [round(RV_UP + SEQ_HALF), round(rowBBottom + HEAD_L)]],
+    'dg-head-loop', 'revise head 03.5-code-review.md', rvRiser)
+  putLabel('REVISE → repair, then re-submit', round(reviseShelfY + 4), round(RV_DROP + 8), round(GUTTER + rowW), true)
+
+  /* REOPEN: row 2 column 5 -> row 1 column 4. OUT of the source's right edge, UP the right-hand
+     channel — the one vertical line on this canvas that crosses nothing — then LEFT along the top
+     band and DOWN into the target's top edge, in the free part of its own footprint. */
+  const reopenTo = idxOf['02-to-be-plan.md']
+  const reopenFrom = idxOf['03.5-code-review.md']
+  const RO_TOP = topY(3)
+  const RO_DOWN = round(nodeX(reopenTo) + 148)
+  const roMid = round(rowBTop + NODE_H / 2)
+  const roOut = ruleH(nodeRight(reopenFrom), roMid, round(RISER_X - nodeRight(reopenFrom)), 'dg-line-loop', 'reopen out 02-to-be-plan.md')
+  const roRiser = ruleV(RISER_X, RO_TOP, round(roMid - RO_TOP), 'dg-line-loop', 'reopen riser 02-to-be-plan.md', roOut)
+  const roShelf = ruleH(RO_DOWN, RO_TOP, round(RISER_X - RO_DOWN), 'dg-line-loop', 'reopen shelf 02-to-be-plan.md', roRiser)
+  const roDrop = ruleV(RO_DOWN, round(rowATop - HEAD_L), round(RO_TOP - rowATop + HEAD_L), 'dg-line-loop', 'reopen drop 02-to-be-plan.md', roShelf)
+  head([[RO_DOWN, rowATop], [round(RO_DOWN - SEQ_HALF), round(rowATop - HEAD_L)], [round(RO_DOWN + SEQ_HALF), round(rowATop - HEAD_L)]],
+    'dg-head-loop', 'reopen head 02-to-be-plan.md', roDrop)
+  putLabel('reopen → back to DRAFT, downstream receipts invalidated', round(RO_TOP + 4), round(GUTTER + 2), round(RO_DOWN - 8), true)
+
+  /* ======================= 12. THE CROSS-RUN BAND ======================== */
+  /* THE ONE EDGE THAT LEAVES THIS RUN, unchanged in shape and in words: three cards edge to edge —
+     the write, the plane it lands in, and the next run's phase entry that reads it — with an arc
+     that leaves the last card and lands inside the first, at the point the loop actually re-enters
+     the workflow. */
+  const crossCardW = Math.ceil(Math.max(
+    tw('writes the plane, then REGISTERS it', FS[CLS.s]),
+    tw('memory/training/<task-type>.md  +  MEMORY.md', FS[CLS.s]),
+    tw('MEMORY PLANE — .recursive/memory/', FS[CLS.s]),
+    tw('training/ is ONE of the 5 kinds read', FS[CLS.s]),
+  ) + 2 * PAD + 4)
+  const crossCardW2 = Math.ceil(Math.max(
+    tw('RUN N+1 — recursive_phase at phase entry', FS[CLS.t]),
+    tw('...returns the shards that match this run', FS[CLS.s]),
+  ) + 2 * PAD + 4)
+  const crossCards = [
+    { w: crossCardW, klass: 'dg-box', t: 'writes the plane, then REGISTERS it', rows: ['memory/training/<task-type>.md  +  MEMORY.md'] },
+    { w: crossCardW, klass: 'dg-box-rail', t: 'MEMORY PLANE — .recursive/memory/', rows: ['training/ is ONE of the 5 kinds read'] },
+    { w: crossCardW2, klass: 'dg-box', t: 'RUN N+1 — recursive_phase at phase entry', rows: ['...returns the shards that match this run'] },
+  ]
+  const crossBoxH = Math.max(
+    Math.round(2 * PAD + lh(FS[CLS.s]) + 1 + lh(FS[CLS.s])),
+    Math.round(2 * PAD + lh(FS[CLS.t]) + 1 + lh(FS[CLS.s])),
+  )
+  const crossTop = y
+  let ccx = GUTTER
+  for (const c of crossCards) {
+    block(ccx, crossTop, c.w, c.klass,
+      [{ cls: c.w === crossCardW2 ? CLS.t : CLS.s, s: c.t }].concat(c.rows.map((s) => ({ cls: CLS.s, s }))),
+      { label: 'cross-run card: ' + c.t.slice(0, 28), pad: PAD, gap: 1 })
+    ccx = round(ccx + c.w)
+  }
+  const retRiser = round(GUTTER - 22)
+  const retY = round(crossTop + PAD + lh(FS[CLS.s]) / 2)
+  const retFootY = round(crossTop + crossBoxH + 26)
+  const retDrop = ruleV(retRiser, retY, round(retFootY - retY), 'dg-line-loop', 'cross-run return drop')
+  ruleH(round(retRiser + LINE_PAD + 1), retFootY, round(GUTTER - retRiser - LINE_PAD - 1), 'dg-line-loop', 'cross-run return foot', retDrop)
+  const retRun = ruleH(retRiser, round(retY - 2 * LINE_PAD), round(GUTTER - retRiser), 'dg-line-loop', 'cross-run return run', retDrop)
+  head([[GUTTER, round(retY + LINE_PAD)], [round(GUTTER - HEAD_L), round(retY - LINE_PAD)], [round(GUTTER - HEAD_L), round(retY + LINE_PAD)]],
+    'dg-head-loop', 'cross-run return head', retRun)
+  textEl(round(retRiser + 2), round(retFootY + 8), CLS.s, 'ACROSS RUNS — the arrow leaves the run and lands at the NEXT one\'s phase entry')
+
+  /* ======================= 13. THE LEGEND ================================ */
+  /* THE PICTURE'S OWN KEY, in shape and word rather than in colour: two rows for the marks on the
+     nodes, two for the connections, and two lines of footnote. Every row is measured against the
+     frame as it is drawn — a legend that hid its own last word was a real defect on this page, and
+     the guard that caught it is kept. */
+  let ly = round(retFootY + 28)
+  const legendRow = (t, items, yy) => {
+    if (t) textEl(GUTTER, yy, CLS.h, t)
+    let lx = t ? round(GUTTER + tw(t, FS[CLS.h]) + 26) : GUTTER
+    const swW = 20, swH = 11
+    for (const [klass, label] of items) {
+      const sw = card(lx, round(yy - 1), swW, swH, klass, 'legend swatch: ' + label)
+      textEl(round(lx + swW + 6), yy, CLS.s, label, sw)
+      lx = round(lx + swW + 6 + tw(label, FS[CLS.s]) + 24)
+    }
+  }
+  legendRow('NODES', [
+    ['dg-legend', 'the phase, in PHASE_SEQUENCE order'],
+    ['dg-legend-rail', 'may be absent (OPTIONAL_PHASES)'],
+    ['dg-legend-refuse', 'a guard rule can refuse here'],
+    ['dg-box-human', 'a person must answer'],
+  ], ly)
+  ly = round(ly + lh(FS[CLS.h]) + 10)
+  legendRow('EDGES', [
+    ['dg-legend', 'required input'],
+    ['dg-legend-cond', 'conditional — source present'],
+    ['dg-legend-wide', 'wildcard — every present artifact'],
+  ], ly)
+  ly = round(ly + lh(FS[CLS.h]) + 10)
+  legendRow('', [
+    ['dg-legend-seq', 'sequence order only: no input edge'],
+    ['dg-legend-rail', 'reads MORE THAN ONE upstream artifact'],
+  ], ly)
+  ly = round(ly + lh(FS[CLS.s]) + 8)
+  const footer1 = 'Violet arcs run BACKWARDS: reopen and REVISE re-enter a node EARLIER in the sequence than their source — against the direction its own row reads. The same arc closes the CROSS-RUN loop below.'
+  const footer2 = 'Row 1 reads left to right, row 2 right to left. Shape, word and count carry every distinction here; colour carries none of them. Every arrow is an entry in the linter\'s own expected-input map.'
+  textEl(GUTTER, ly, CLS.s, footer1)
+  ly = round(ly + lh(FS[CLS.s]) + 4)
+  textEl(GUTTER, ly, CLS.s, footer2)
+  ly = round(ly + lh(FS[CLS.s]))
+
+  /* ======================= 14. THE TITLE AND THE FRAME =================== */
+  const TITLE = 'THE WORKFLOW AS A GRAPH — ' + PHASES.length + ' phase artifacts, ' + EDGES.length + ' directed edges, all of them drawn here'
+  textEl(GUTTER, titleY, CLS.a, TITLE)
+  void laneLabelsDrawn
+
+  /* ⚠ NOTHING MAY RUN PAST THE FRAME. The chart is a fixed-width picture in a wrapper that scrolls
+     below the width it was drawn for, so anything wider than the frame is clipped by the wrapper's
+     own edge. Each of these is therefore a BUILD FAILURE rather than a clipped word on the page —
+     the legend's last word was once measured hanging off this frame. */
+  const frameR = round(GRID_R + 24)
+  for (const [what, text, cls] of [
+    ['the first footer note', footer1, CLS.s],
+    ['the second footer note', footer2, CLS.s],
+    ['the title', TITLE, CLS.a],
+    ['the first rail line', railLines[0][1], CLS.t],
+    ['the second rail line', railLines[1][1], CLS.s],
+    ['the third rail line', railLines[2][1], CLS.s],
+  ]) {
+    const wide = round(GUTTER + tw(text, cls))
+    if (wide > frameR) throw new Error('overview chart: ' + what + ' is ' + round(wide - frameR) + ' units wider than the frame')
+  }
+  /* The frame ends BELOW the last line of text, not at its top: the height is derived from the last
+     row the chart drew plus its own line height, so the last line cannot fall off the bottom edge.
+     Both dimensions are derived — a chart that grows cannot quietly grow past its column. */
+  return { x: 0, y: 0, width: W, height: Math.ceil(ly + 2 * LINE_PAD) }
+}
+
+/**
+ * ⚠ THE WIDTH AND THE EMPTY SPACE ARE INVARIANTS, NOT MEASUREMENTS SOMEBODY ONCE TOOK.
+ *
+ * The overview was 2854 units wide in a 1141-unit column for a whole round, and every check in
+ * this file passed, because no check compared the chart with the box it lands in. These are the
+ * numbers that would have failed, and both `--verify` and `check-workflow-map.mjs` assert them
+ * against the emitted manifest (neither imports them from the other).
+ *
+ *   · MIN_VIEWPORT_W — 1280 CSS px: the narrowest desktop window this page claims to support.
+ *     At that width the reading column gives the chart 1141 units of SVG space (measured in
+ *     headless Chromium at 1280x900, not derived from the token arithmetic); at 1440, where the
+ *     column is at its 1340px cap, it gives 1216. The chart must be under the SMALLER one.
+ *   · WIDTH_BUDGET — 1130 units: the 1141 measured at the minimum viewport, less 11 units of
+ *     slack so that a change to a padding token cannot silently push the chart into a scroll.
+ *   · HEIGHT_BUDGET — 780 units: the chart is read as ONE picture in a 1440x900 window, and 900
+ *     less the sticky tab strip (108px) and a 12px margin leaves 780 for the drawing.
+ *   · MAX_EMPTY_BAND — 48 units: the tallest run of the frame's height that holds no ink at all.
+ *     The defect this catches is the one a reader sees: a marker floating alone in a band, or a
+ *     strip of annotations detached from the nodes it belongs to. The old chart had a 140-unit
+ *     hole under its title and a 70-unit one above its node row.
+ */
+const OVERVIEW_LIMITS = { MIN_VIEWPORT_W: 1280, WIDTH_BUDGET: 1130, HEIGHT_BUDGET: 780, MAX_EMPTY_BAND: 48 }
+
+/**
+ * The tallest run of the frame's own height that holds no reserved ink, computed from the boxes
+ * the engine actually reserved. This is deliberately NOT the bounding box of the drawing — a
+ * bounding box cannot see a hole in the middle of it, which is exactly how a chart with 24% of
+ * its height empty passed every check for a round.
+ */
+function emptyBandOf(L) {
+  const [ox, oy, w, h] = L.viewBox
+  const spans = L.boxes
+    .map((b) => [Math.max(oy, b[2]), Math.min(oy + h, b[2] + b[4])])
+    .filter(([a, b]) => b > a)
+    .sort((a, b) => a[0] - b[0])
+  let worst = 0, reach = oy
+  for (const [a, b] of spans) {
+    if (a > reach) worst = Math.max(worst, a - reach)
+    reach = Math.max(reach, b)
+  }
+  return { worst: Math.round(Math.max(worst, oy + h - reach) * 100) / 100, width: w, height: h }
+}
